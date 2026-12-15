@@ -1,4 +1,9 @@
-"""The DC Schools League table.
+"""The DC Schools League table, and the BP league that mirrors it.
+
+There is one league per format and season: a `LeagueTournament` or `LeagueAdjustment` says which
+(`format`, two-team by default), and a BP league tournament links only a BP tab. The rules are the
+same for both; a BP finish comes from the BP elims (`bp_brackets`), where the final's three other
+teams are each runner-up.
 
 Per league tournament a school scores:
 - **knockout points** for its *best* team in the open (primary) bracket: champion 8, runner-up
@@ -21,6 +26,7 @@ from datetime import date as Date
 from sqlmodel import Session, SQLModel, select
 
 from app.models import (
+    DebateFormat,
     Institution,
     LeagueAdjustment,
     LeagueFinish,
@@ -33,7 +39,7 @@ from app.models import (
     Team,
     Tournament,
 )
-from app.services.formats import tournament_is
+from app.services.formats import TWO_TEAM, tournament_is
 from app.services.public_site import cache
 from app.services.public_site.brackets import Bracket, derive_brackets
 from app.services.public_site.loaders import institution_refs, tournament_refs
@@ -154,6 +160,7 @@ class LeagueRow(SQLModel):
 
 
 class League(SQLModel):
+    format: DebateFormat = TWO_TEAM
     season: int
     seasons: list[int]  # newest first
     tournaments: list[LeagueColumn]
@@ -208,13 +215,31 @@ def _bracket_finish(bracket: Bracket, team_id: int) -> LeagueFinish | None:
     return FINISH_BY_DEPTH.get(depth) if depth is not None else None
 
 
-def computed_results(session: Session, tournament_ids: list[int]) -> ComputedResults:
-    """Best finish per school per tournament, from the tabs: two queries however many."""
+def computed_results(session: Session, tournament_ids: list[int], fmt: DebateFormat = TWO_TEAM) -> ComputedResults:
+    """Best finish per school per tournament, from the tabs: a few queries however many."""
     result = ComputedResults(best={}, unattributed=[], no_elims=set(), no_champion=set())
     if not tournament_ids:
         return result
-    elims = elim_rounds_by_tournament(session, tournament_ids=tournament_ids)
     finishes: dict[int, dict[int, LeagueFinish]] = {}
+    if fmt == DebateFormat.BP:
+        from app.services.public_site.bp import bp_brackets  # bp.py reads the league for its debater page
+
+        for tid, bracket in bp_brackets(session, tournament_ids).items():
+            if not bracket.has_elims:
+                result.no_elims.add(tid)
+                continue
+            if bracket.champion is None:
+                result.no_champion.add(tid)
+            by_team = {
+                team_id: finish
+                for team_id, depth in bracket.depths.items()
+                if (finish := FINISH_BY_DEPTH.get(depth)) is not None
+            }
+            if bracket.champion is not None:
+                by_team[bracket.champion] = LeagueFinish.CHAMPION
+            finishes[tid] = by_team
+        tournament_ids = []  # the two-team brackets below are skipped
+    elims = elim_rounds_by_tournament(session, tournament_ids=tournament_ids) if tournament_ids else {}
     for tid in tournament_ids:
         brackets = derive_brackets(elims.get(tid, []))
         primary = next((b for b in brackets if b.primary), None)
@@ -254,9 +279,9 @@ def computed_results(session: Session, tournament_ids: list[int]) -> ComputedRes
 # --- the table --------------------------------------------------------------------------
 
 
-def seasons(session: Session) -> list[int]:
-    found = set(session.exec(select(LeagueTournament.season).distinct()).all())
-    found |= set(session.exec(select(LeagueAdjustment.season).distinct()).all())
+def seasons(session: Session, fmt: DebateFormat = TWO_TEAM) -> list[int]:
+    found = set(session.exec(select(LeagueTournament.season).where(LeagueTournament.format == fmt).distinct()).all())
+    found |= set(session.exec(select(LeagueAdjustment.season).where(LeagueAdjustment.format == fmt).distinct()).all())
     return sorted(found, reverse=True)
 
 
@@ -268,8 +293,10 @@ def column_label(lt: LeagueTournament, tournament: TournamentRef | None) -> str:
     return lt.name
 
 
-def league_tournaments(session: Session, season: int) -> list[LeagueTournament]:
-    rows = session.exec(select(LeagueTournament).where(LeagueTournament.season == season)).all()
+def league_tournaments(session: Session, season: int, fmt: DebateFormat = TWO_TEAM) -> list[LeagueTournament]:
+    rows = session.exec(
+        select(LeagueTournament).where(LeagueTournament.season == season, LeagueTournament.format == fmt)
+    ).all()
     return sorted(rows, key=lambda lt: (lt.date is None, lt.date or Date.min, lt.name.lower(), lt.id))
 
 
@@ -302,11 +329,11 @@ class _Cell:
         return sum(a.points for a in self.adjustments or [])
 
 
-def build_league(session: Session, season: int | None) -> League:
-    all_seasons = seasons(session)
+def build_league(session: Session, season: int | None, fmt: DebateFormat = TWO_TEAM) -> League:
+    all_seasons = seasons(session, fmt)
     resolved = season if season is not None else (all_seasons[0] if all_seasons else Date.today().year)
 
-    lts = league_tournaments(session, resolved)
+    lts = league_tournaments(session, resolved, fmt)
     lt_ids = [lt.id for lt in lts]
     hosts = hosts_by_tournament(session, lt_ids)
     manual = session.exec(
@@ -314,11 +341,11 @@ def build_league(session: Session, season: int | None) -> League:
     ).all()
     adjustments = session.exec(
         select(LeagueAdjustment)
-        .where(LeagueAdjustment.season == resolved)
+        .where(LeagueAdjustment.season == resolved, LeagueAdjustment.format == fmt)
         .order_by(LeagueAdjustment.id)
     ).all()
     linked = [lt.tournament_id for lt in lts if lt.tournament_id is not None]
-    computed = computed_results(session, linked)
+    computed = computed_results(session, linked, fmt)
     tournaments = tournament_refs(session, linked)
 
     # (institution_id, column index) -> cell
@@ -417,6 +444,7 @@ def build_league(session: Session, season: int | None) -> League:
         row.rank = rows[position - 1].rank if position and row.total == rows[position - 1].total else position + 1
 
     return League(
+        format=fmt,
         season=resolved,
         seasons=all_seasons,
         tournaments=columns,
@@ -425,9 +453,10 @@ def build_league(session: Session, season: int | None) -> League:
     )
 
 
-def league(session: Session, season: int | None) -> League:
+def league(session: Session, season: int | None, fmt: DebateFormat = TWO_TEAM) -> League:
     # The trailing version retires rows cached before `LeagueCell.team_id` existed.
-    return cache.persisted(session, ("league", season or "", 2), lambda: build_league(session, season))
+    key = ("league", season or "", 2) if fmt == TWO_TEAM else ("bp_league", season or "", 1)
+    return cache.persisted(session, key, lambda: build_league(session, season, fmt))
 
 
 # --- a debater's share --------------------------------------------------------------------
@@ -469,7 +498,7 @@ class DebaterLeague:
     points_by_tournament: dict[int, float]
 
 
-def debater_league(session: Session, team_ids: set[int]) -> DebaterLeague:
+def debater_league(session: Session, team_ids: set[int], fmt: DebateFormat = TWO_TEAM) -> DebaterLeague:
     """Credit every member of a school's scoring team with that team's knockout points.
 
     Read from the cached table, so it always agrees with `/league`. Hosting points and
@@ -481,13 +510,13 @@ def debater_league(session: Session, team_ids: set[int]) -> DebaterLeague:
     linked = session.exec(
         select(LeagueTournament.season, LeagueTournament.tournament_id)
         .join(Team, Team.tournament_id == LeagueTournament.tournament_id)
-        .where(Team.id.in_(team_ids))
+        .where(Team.id.in_(team_ids), LeagueTournament.format == fmt)
         .distinct()
     ).all()
     for _season, tournament_id in linked:
         result.points_by_tournament[tournament_id] = 0
     for season in sorted({s for s, _t in linked}, reverse=True):
-        table = league(session, season)
+        table = league(session, season, fmt)
         found: list[tuple[int, DebaterLeagueEntry]] = []
         season_rows: list[DebaterLeagueSeason] = []
         for row in table.rows:
@@ -541,8 +570,8 @@ class LeagueIssue(SQLModel):
     team_id: int | None = None
 
 
-def league_issues(session: Session, season: int) -> list[LeagueIssue]:
-    lts = league_tournaments(session, season)
+def league_issues(session: Session, season: int, fmt: DebateFormat = TWO_TEAM) -> list[LeagueIssue]:
+    lts = league_tournaments(session, season, fmt)
     lt_by_tournament = {lt.tournament_id: lt for lt in lts if lt.tournament_id is not None}
     hosts = hosts_by_tournament(session, [lt.id for lt in lts])
     manual_counts: dict[int, int] = defaultdict(int)
@@ -552,7 +581,7 @@ def league_issues(session: Session, season: int) -> list[LeagueIssue]:
         )
     ).all():
         manual_counts[lt_id] += 1
-    computed = computed_results(session, list(lt_by_tournament))
+    computed = computed_results(session, list(lt_by_tournament), fmt)
 
     issues: list[LeagueIssue] = []
     for lt in lts:
@@ -610,6 +639,7 @@ def league_issues(session: Session, season: int) -> list[LeagueIssue]:
 
 class LeagueTournamentAdmin(SQLModel):
     id: int
+    format: DebateFormat = TWO_TEAM
     season: int
     name: str
     label: str | None = None
@@ -623,8 +653,8 @@ class LeagueTournamentAdmin(SQLModel):
     manual_results: int
 
 
-def admin_tournaments(session: Session, season: int) -> list[LeagueTournamentAdmin]:
-    lts = league_tournaments(session, season)
+def admin_tournaments(session: Session, season: int, fmt: DebateFormat = TWO_TEAM) -> list[LeagueTournamentAdmin]:
+    lts = league_tournaments(session, season, fmt)
     ids = [lt.id for lt in lts]
     hosts = hosts_by_tournament(session, ids)
     counts: dict[int, int] = defaultdict(int)
@@ -640,6 +670,7 @@ def admin_tournaments(session: Session, season: int) -> list[LeagueTournamentAdm
         out.append(
             LeagueTournamentAdmin(
                 id=lt.id,
+                format=lt.format,
                 season=lt.season,
                 name=lt.name,
                 label=lt.label,
@@ -657,7 +688,7 @@ def admin_tournaments(session: Session, season: int) -> list[LeagueTournamentAdm
 
 
 def admin_tournament(session: Session, lt: LeagueTournament) -> LeagueTournamentAdmin:
-    return next(row for row in admin_tournaments(session, lt.season) if row.id == lt.id)
+    return next(row for row in admin_tournaments(session, lt.season, lt.format) if row.id == lt.id)
 
 
 def season_of_tournament(t: Tournament) -> int | None:
@@ -665,7 +696,7 @@ def season_of_tournament(t: Tournament) -> int | None:
     return int(s) if s is not None else None
 
 
-def candidates(session: Session, season: int) -> list[TournamentRef]:
+def candidates(session: Session, season: int, fmt: DebateFormat = TWO_TEAM) -> list[TournamentRef]:
     """Imported tournaments of that season that aren't in the league yet."""
     taken = set(
         session.exec(
@@ -674,7 +705,7 @@ def candidates(session: Session, season: int) -> list[TournamentRef]:
     )
     rows = [
         t
-        for t in session.exec(select(Tournament).where(tournament_is())).all()
+        for t in session.exec(select(Tournament).where(tournament_is(fmt))).all()
         if t.id not in taken and season_of_tournament(t) == season
     ]
     rows.sort(key=lambda t: (t.date is None, t.date or Date.min, t.name.lower()))
@@ -704,7 +735,7 @@ def admin_results(session: Session, lt: LeagueTournament) -> LeagueResults:
     }
     computed: dict[int, ComputedFinish] = {}
     if lt.tournament_id is not None:
-        computed = computed_results(session, [lt.tournament_id]).best.get(lt.tournament_id, {})
+        computed = computed_results(session, [lt.tournament_id], lt.format).best.get(lt.tournament_id, {})
     inst = institution_refs(session, set(manual) | set(computed))
     rows = []
     for institution_id in set(manual) | set(computed):
@@ -764,10 +795,13 @@ def _set_hosts(session: Session, lt: LeagueTournament, host_ids: list[int]) -> N
         session.add(LeagueHost(league_tournament_id=lt.id, institution_id=institution_id))
 
 
-def _linked_tournament(session: Session, tournament_id: int, own_id: int | None) -> Tournament:
+def _linked_tournament(session: Session, tournament_id: int, own_id: int | None, fmt: DebateFormat | None) -> Tournament:
     tournament = session.get(Tournament, tournament_id)
     if tournament is None:
         raise LeagueNotFound(f"Tournament {tournament_id} not found")
+    if fmt is not None and tournament.format != fmt:
+        league_name = "BP league" if fmt == DebateFormat.BP else "Schools League"
+        raise LeagueInvalid(f"{tournament.name} is a {tournament.format.value} tournament, not one for the {league_name}")
     taken = session.exec(
         select(LeagueTournament).where(LeagueTournament.tournament_id == tournament_id)
     ).first()
@@ -780,10 +814,12 @@ def create_league_tournament(session: Session, body: LeagueTournamentCreate) -> 
     _check_institutions(session, body.host_ids)
     data = body.model_dump(exclude={"host_ids"})
     if body.tournament_id is not None:
-        tournament = _linked_tournament(session, body.tournament_id, None)
+        tournament = _linked_tournament(session, body.tournament_id, None, body.format)
+        data["format"] = tournament.format
         data["name"] = data["name"] or tournament.name
         data["date"] = data["date"] or tournament.date
         data["season"] = data["season"] or season_of_tournament(tournament)
+    data["format"] = data["format"] or TWO_TEAM
     if not data["name"]:
         raise LeagueInvalid("A tournament that isn't imported needs a name")
     if data["season"] is None:
@@ -807,7 +843,7 @@ def update_league_tournament(
         if key in data and data[key] is None:
             raise LeagueInvalid(f"{key} can't be empty")
     if data.get("tournament_id") is not None:
-        _linked_tournament(session, data["tournament_id"], lt.id)
+        _linked_tournament(session, data["tournament_id"], lt.id, lt.format)
     for key, value in data.items():
         setattr(lt, key, value)
     session.add(lt)

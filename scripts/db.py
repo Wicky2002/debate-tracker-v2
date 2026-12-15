@@ -52,6 +52,9 @@ BP_FORMAT_SQL = [
     EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL;
     END $$
     """,
+    # The BP league: league tournaments and adjustments say which league they belong to.
+    "ALTER TABLE leaguetournament ADD COLUMN IF NOT EXISTS format debateformat NOT NULL DEFAULT 'TWO_TEAM'",
+    "ALTER TABLE leagueadjustment ADD COLUMN IF NOT EXISTS format debateformat NOT NULL DEFAULT 'TWO_TEAM'",
 ]
 
 
@@ -65,7 +68,7 @@ def bp_format() -> None:
         for statement in BP_FORMAT_SQL:
             conn.exec_driver_sql(statement)
     SQLModel.metadata.create_all(engine)
-    print("tournament.format and per-site slug uniqueness in place; BP tables created.")
+    print("tournament.format, league formats and per-site slug uniqueness in place; BP tables created.")
 
 
 def drop() -> None:

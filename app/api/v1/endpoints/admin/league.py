@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from app.api.crud import ListParams, add_crud_routes
 from app.api.deps import SessionDep, get_or_404
 from app.models import (
+    DebateFormat,
     Institution,
     LeagueAdjustment,
     LeagueAdjustmentCreate,
@@ -25,6 +26,8 @@ router = APIRouter()
 views = APIRouter(prefix="/league", tags=["admin: league"])
 
 SeasonQuery = Query(ge=YEAR_MIN, le=YEAR_MAX)
+# Which league: the Schools League (two_team, the default) or the BP league (bp).
+FormatQuery = Query(default=DebateFormat.TWO_TEAM, alias="format")
 
 
 @contextmanager
@@ -41,23 +44,27 @@ def league_errors() -> Iterator[None]:
 
 @views.get("/tournaments", response_model=list[league_service.LeagueTournamentAdmin])
 def list_league_tournaments(
-    session: SessionDep, season: int = SeasonQuery
+    session: SessionDep, season: int = SeasonQuery, fmt: DebateFormat = FormatQuery
 ) -> list[league_service.LeagueTournamentAdmin]:
     """The season's league tournaments in date order, with hosts and hosting points."""
-    return league_service.admin_tournaments(session, season)
+    return league_service.admin_tournaments(session, season, fmt)
 
 
 @views.get("/candidates", response_model=list[TournamentRef])
-def league_candidates(session: SessionDep, season: int = SeasonQuery) -> list[TournamentRef]:
-    """Imported tournaments of that season that aren't in the league yet."""
-    return league_service.candidates(session, season)
+def league_candidates(
+    session: SessionDep, season: int = SeasonQuery, fmt: DebateFormat = FormatQuery
+) -> list[TournamentRef]:
+    """Imported tournaments of that season and format that aren't in a league yet."""
+    return league_service.candidates(session, season, fmt)
 
 
 @views.get("/issues", response_model=list[league_service.LeagueIssue])
-def league_issues(session: SessionDep, season: int = SeasonQuery) -> list[league_service.LeagueIssue]:
+def league_issues(
+    session: SessionDep, season: int = SeasonQuery, fmt: DebateFormat = FormatQuery
+) -> list[league_service.LeagueIssue]:
     """What keeps the season's table from being right: teams with a finish but no school,
     tabs with no final, hosted tournaments with no team count, manual ones with no results."""
-    return league_service.league_issues(session, season)
+    return league_service.league_issues(session, season, fmt)
 
 
 @views.post(
@@ -118,6 +125,7 @@ router.include_router(views)
 
 class AdjustmentFilters(ListParams):
     season: int | None = None
+    format: DebateFormat | None = None
     institution_id: int | None = None
 
 

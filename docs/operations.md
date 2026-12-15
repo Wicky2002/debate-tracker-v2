@@ -26,8 +26,10 @@ make db-bp-format
 
 In one transaction it creates the `debateformat` enum, adds `tournament.format` (existing
 rows become `TWO_TEAM`), replaces the globally unique `ix_tournament_slug` with a plain index
-plus `uq_tournament_source UNIQUE NULLS NOT DISTINCT (base_url, slug)`, and then creates the
-BP tables. It is safe to re-run and never touches existing rows otherwise.
+plus `uq_tournament_source UNIQUE NULLS NOT DISTINCT (base_url, slug)`, adds
+`leaguetournament.format` and `leagueadjustment.format` for the BP league (existing rows stay in
+the Schools League), and then creates the BP tables. It is safe to re-run, so run it again if a
+database was upgraded before the BP league existed; it never touches existing rows otherwise.
 
 
 ## Merging duplicates

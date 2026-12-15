@@ -8,7 +8,7 @@ from datetime import date as Date
 
 from sqlmodel import Field, SQLModel, UniqueConstraint
 
-from app.models.enums import LeagueFinish
+from app.models.enums import DebateFormat, LeagueFinish
 from app.models.membership import YEAR_MAX, YEAR_MIN
 
 
@@ -26,6 +26,9 @@ class LeagueTournamentBase(SQLModel):
 
 class LeagueTournament(LeagueTournamentBase, table=True):
     id: int | None = Field(default=None, primary_key=True)
+    # Which league: the Schools League (two-team) or the BP league. Set when it is added
+    # (from the linked tournament, if any) and never changed.
+    format: DebateFormat = DebateFormat.TWO_TEAM
     # The imported tab, when there is one. A deleted tournament leaves a manual league entry.
     tournament_id: int | None = Field(
         default=None, foreign_key="tournament.id", unique=True, ondelete="SET NULL"
@@ -33,8 +36,9 @@ class LeagueTournament(LeagueTournamentBase, table=True):
 
 
 class LeagueTournamentCreate(SQLModel):
-    """`name`, `date` and `season` default from the linked tournament."""
+    """`name`, `date`, `season` and `format` default from the linked tournament."""
 
+    format: DebateFormat | None = None
     season: int | None = Field(default=None, ge=YEAR_MIN, le=YEAR_MAX)
     name: str | None = Field(default=None, min_length=1)
     label: str | None = None
@@ -103,6 +107,8 @@ class LeagueAdjustment(LeagueAdjustmentBase, table=True):
     """Points outside the rules (a penalty, a board decision). With no tournament it goes in
     the table's "Other" column."""
 
+    format: DebateFormat = DebateFormat.TWO_TEAM
+
 
     id: int | None = Field(default=None, primary_key=True)
     institution_id: int = Field(foreign_key="institution.id", index=True)
@@ -112,12 +118,14 @@ class LeagueAdjustment(LeagueAdjustmentBase, table=True):
 
 
 class LeagueAdjustmentCreate(LeagueAdjustmentBase):
+    format: DebateFormat = DebateFormat.TWO_TEAM  # the league it counts in
     institution_id: int
     league_tournament_id: int | None = None
 
 
 class LeagueAdjustmentPublic(LeagueAdjustmentBase):
     id: int
+    format: DebateFormat
     institution_id: int
     league_tournament_id: int | None
 
