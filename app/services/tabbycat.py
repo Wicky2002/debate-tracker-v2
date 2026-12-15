@@ -1059,6 +1059,27 @@ def _normalize_bp_side(value) -> BPSide | None:
 BP_SPEAKERS_PER_TEAM = 2
 
 
+def _without_side_breaks(client, slug: str, rounds_payload: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split off the elimination rounds of side breaks (a novice or ESL break), which BP tracking
+    leaves out: only the open (general) break's elims are kept. The break categories are fetched
+    only when the elims name more than one, so a tab with one break costs no extra request."""
+    categories = {r.get("break_category") for r in rounds_payload if r.get("stage") == "E" and r.get("break_category")}
+    if len(categories) < 2:
+        return rounds_payload, []
+    general = {
+        category["url"]
+        for category in client.get_list(client.url(f"/api/v1/tournaments/{slug}/break-categories"))
+        if category.get("is_general") and category.get("url")
+    }
+    if not general:
+        return rounds_payload, []  # can't tell which break is the open one: keep everything
+    kept, skipped = [], []
+    for round_data in rounds_payload:
+        side = round_data.get("stage") == "E" and round_data.get("break_category") not in (None, *general)
+        (skipped if side else kept).append(round_data)
+    return kept, skipped
+
+
 def _detect_format(rounds_payload: list[dict], pairings_by_seq: dict[int, list]) -> DebateFormat:
     """BP when the first round with a draw has a four-team pairing, else two-team. Read from
     the pairings the import fetches anyway (they're kept for the round loop), so detection
@@ -1386,6 +1407,9 @@ def _run_import(
         if pairings_by_seq[round_data["seq"]]:
             break
     debate_format = _detect_format(rounds_payload, pairings_by_seq)
+    skipped_rounds: list[dict] = []
+    if debate_format == DebateFormat.BP:
+        rounds_payload, skipped_rounds = _without_side_breaks(client, slug, rounds_payload)
     speakers_per_team = BP_SPEAKERS_PER_TEAM
     with _record_context(f"tournament {slug}", tourney_data):
         tournament = Tournament(
@@ -1415,6 +1439,14 @@ def _run_import(
         )
     if debate_format == DebateFormat.BP:
         _issue(report, "info", "bp_format", "British Parliamentary tab: debates are imported as four-team BP debates")
+    if skipped_rounds:
+        _issue(
+            report,
+            "info",
+            "side_break_rounds_skipped",
+            "Left out the elimination rounds of side breaks (novice and the like), which aren't tracked: "
+            + ", ".join(r.get("abbreviation") or r.get("name") or f"seq {r.get('seq')}" for r in skipped_rounds),
+        )
     created_ids: dict[str, set[int]] = {"institution": set(), "debater": set(), "judge": set()}
     claimed: dict[str, dict[int, str | None]] = {"debater": {}, "judge": {}}
     person_index: dict[str, PersonIndex] = {

@@ -23,6 +23,7 @@ from app.models import (
     Team,
     TeamMember,
 )
+from app.services.formats import bp_only_debater, bp_only_judge, team_is
 from app.services.public_site import field
 from app.services.public_site.loaders import debater_refs, institution_ref, judge_refs, person_name
 from app.services.public_site.schemas import (
@@ -125,7 +126,7 @@ def build_public_institution(session: Session, institution: Institution) -> Publ
     aggregates = field.institution_aggregates(session)
     agg = aggregates.by_id.get(iid) or field.InstitutionAggregate(institution_id=iid)
 
-    own_teams = session.exec(select(Team).where(Team.institution_id == iid)).all()
+    own_teams = session.exec(select(Team).where(Team.institution_id == iid, team_is())).all()
     tournament_ids = sorted({t.tournament_id for t in own_teams})
     snapshots = {tid: tournament_snapshot(session, tid) for tid in tournament_ids}
     snapshots = {tid: s for tid, s in snapshots.items() if s is not None}
@@ -256,12 +257,12 @@ def build_public_institution(session: Session, institution: Institution) -> Publ
             select(Debater, DebaterProfile)
             .join(DebaterProfile, DebaterProfile.debater_id == Debater.id, isouter=True)
             .join(latest, latest.c.debater_id == Debater.id, isouter=True)
-            .where(school_id(latest) == iid)
+            .where(school_id(latest) == iid, ~bp_only_debater())
         ).all()
     ]
     roster.sort(key=lambda r: (-r.rounds, r.debater.name))
 
-    judge_objs = session.exec(select(Judge).where(Judge.institution_id == iid)).all()
+    judge_objs = session.exec(select(Judge).where(Judge.institution_id == iid, ~bp_only_judge())).all()
     involvement = {
         jid: (debates, tournaments)
         for jid, debates, tournaments in session.exec(

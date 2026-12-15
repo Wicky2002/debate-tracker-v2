@@ -17,6 +17,8 @@ pairings make it a **British Parliamentary** tournament (OG / OO / CG / CO, stor
 tables, `format: "bp"` in the report), two-team pairings an Asian / Australs / WSDC one. In
 BP, prelim results come from the team points on each scoresheet (3/2/1/0, i.e. a 1-4
 ranking) and elimination results from who advanced; elimination speeches carry no score.
+Only the open break is tracked in BP: the elimination rounds of side breaks (a novice or
+ESL break) are left out, with a `side_break_rounds_skipped` note naming them.
 
 Tabbycat's model is still richer than either schema (multiple motions per round, arbitrary
 score criteria), so anything that doesn't map is skipped rather than aborting the import —

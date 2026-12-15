@@ -20,6 +20,7 @@ from app.models import (
     Team,
     Tournament,
 )
+from app.services.formats import team_is, tournament_is
 from app.services.stats import core
 from app.services.stats import debater as debater_stats
 from app.services.stats import judge as judge_stats
@@ -230,7 +231,7 @@ def global_distribution(session: Session) -> GlobalDistribution:
 def speaker_leaderboard(session: Session, limit: int = 10) -> list[LeaderboardEntry]:
     """Best single-tournament speaker performances all-time: the top `limit` of every
     tournament's tab, flattened and sorted by average descending."""
-    tournaments = session.exec(select(Tournament)).all()
+    tournaments = session.exec(select(Tournament).where(tournament_is())).all()
     entries: list[LeaderboardEntry] = []
     for tournament in tournaments:
         tab = tournament_stats.speaker_tab(session, tournament.id)
@@ -252,7 +253,7 @@ def speaker_leaderboard(session: Session, limit: int = 10) -> list[LeaderboardEn
 
 def institution_stats(session: Session, institution_id: int) -> InstitutionStats:
     institution = session.get(Institution, institution_id)
-    teams = session.exec(select(Team).where(Team.institution_id == institution_id)).all()
+    teams = session.exec(select(Team).where(Team.institution_id == institution_id, team_is())).all()
     debaters = session.exec(select(Debater).where(Debater.institution_id == institution_id)).all()
     judges = session.exec(select(Judge).where(Judge.institution_id == institution_id)).all()
 

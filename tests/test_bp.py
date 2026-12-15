@@ -197,6 +197,29 @@ def test_bp_import_is_rolled_back_on_dry_run(session: Session) -> None:
     assert session.exec(select(Tournament)).all() == []
 
 
+
+def test_side_break_elims_are_left_out(session: Session) -> None:
+    """Only the open break's elims are tracked: a novice final is skipped without fetching its
+    draw (respx fails on any request that isn't mocked)."""
+    open_, novice = t("/break-categories/1"), t("/break-categories/2")
+    rounds = [dict(ROUNDS[0]), dict(ROUNDS[1], break_category=open_)]
+    rounds.append(dict(ROUNDS[1], id=3, url=t("/rounds/3"), seq=3, name="Novice Final", abbreviation="NF", break_category=novice))
+    with respx.mock:
+        register_bp_routes()
+        respx.get(t("/rounds")).mock(return_value=httpx.Response(200, json=rounds))
+        respx.get(t("/break-categories")).mock(return_value=httpx.Response(200, json=[
+            {"id": 1, "url": open_, "name": "Open", "slug": "open", "is_general": True},
+            {"id": 2, "url": novice, "name": "Novice", "slug": "novice", "is_general": False},
+        ]))
+        report = import_tournament(BASE_URL, SLUG, session=session)
+
+    assert report.blocking == []
+    assert (report.rounds, report.debates) == (2, 2)
+    skipped = next(i for i in report.issues if i.code == "side_break_rounds_skipped")
+    assert "NF" in skipped.message
+    assert sorted(session.exec(select(Round.abbr)).all()) == ["GF", "R1"]
+
+
 # --- Result rules ---------------------------------------------------------------------------
 
 
