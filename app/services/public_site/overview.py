@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from sqlmodel import Session, SQLModel, func, select
 
 from app.models import Debate, DebateJudge, Round, Tournament
+from app.services.formats import tournament_is
 from app.services.public_site import cache
 from app.services.public_site.loaders import institution_refs, team_refs
 from app.services.public_site.schemas import InstitutionRef, PersonRef, TeamRef, TournamentRef
@@ -117,7 +118,7 @@ def _mean(total: float, n: int) -> float | None:
 
 
 def build_overview(session: Session, season: str | None) -> PublicOverview:
-    tournaments = session.exec(select(Tournament)).all()
+    tournaments = session.exec(select(Tournament).where(tournament_is())).all()
     by_season: dict[str, list[Tournament]] = defaultdict(list)
     for t in tournaments:
         s = season_of(t)

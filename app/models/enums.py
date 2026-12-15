@@ -185,3 +185,24 @@ class LeagueFinish(str, Enum):
     QUARTER = "quarter"
     OCTO = "octo"
     DOUBLE_OCTO = "double_octo"
+
+
+class DebateFormat(str, Enum):
+    """A tournament's format. Two-team (Asian / Australs / WSDC) debates live in `Debate`; BP
+    (British Parliamentary, four teams) debates in `BPDebate`. Everything above the debate
+    (tournament, rounds, teams, people, schools) is shared."""
+
+    TWO_TEAM = "two_team"
+    BP = "bp"
+
+
+class BPSide(str, Enum):
+    OG = "og"
+    OO = "oo"
+    CG = "cg"
+    CO = "co"
+
+
+class BPPosition(int, Enum):
+    FIRST = 1
+    SECOND = 2

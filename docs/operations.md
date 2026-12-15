@@ -14,6 +14,21 @@ make db-reset     # drop + create + seed — prompts for confirmation
 prompt before they run. All targets shell out to `scripts/db.py` against whatever
 `DATABASE_URL` is configured.
 
+### Upgrading an existing database for BP
+
+The BP release changes the `tournament` table, which `create_all` can't do. Run this once
+against the production database **before** deploying that release (the new code selects
+`tournament.format`, so every tournament query fails until the column exists):
+
+```bash
+make db-bp-format
+```
+
+In one transaction it creates the `debateformat` enum, adds `tournament.format` (existing
+rows become `TWO_TEAM`), replaces the globally unique `ix_tournament_slug` with a plain index
+plus `uq_tournament_source UNIQUE NULLS NOT DISTINCT (base_url, slug)`, and then creates the
+BP tables. It is safe to re-run and never touches existing rows otherwise.
+
 
 ## Merging duplicates
 

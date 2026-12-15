@@ -14,6 +14,7 @@ from sqlmodel import Session, select
 
 from app.core.config import settings
 from app.models import (
+    DebateFormat,
     Debate,
     DebateJudge,
     Debater,
@@ -219,7 +220,7 @@ def test_check_flags_bp_debates_and_already_imported(client: TestClient, session
     assert any(i["code"] == "bp_debate" for i in job["report"]["issues"])
     assert any(i["code"] == "team_size" for i in job["report"]["issues"])  # team 4 has two speakers
 
-    session.add(Tournament(name="Sample Tab", slug=SLUG))
+    session.add(Tournament(name="Sample Tab", slug=SLUG, base_url=BASE_URL))
     session.commit()
     with respx.mock:
         register_routes()
@@ -230,12 +231,16 @@ def test_check_flags_bp_debates_and_already_imported(client: TestClient, session
     assert resp.status_code == 409
 
 
-def test_bp_only_tournament_is_blocking(session: Session) -> None:
+def test_four_team_draw_imports_as_bp(session: Session) -> None:
+    """The first drawn round decides the format: here round 1 has no draw and round 2 is a
+    four-team pairing, so it's a BP tab (it used to be blocked as "no two-team debates")."""
     with respx.mock:
         register_routes()
         respx.get(u(f"/api/v1/tournaments/{SLUG}/rounds/1/pairings")).mock(return_value=httpx.Response(200, json=[]))
-        report = import_tournament(BASE_URL, SLUG, session=session, dry_run=True)
-    assert [i.code for i in report.blocking] == ["no_two_team_debates"]
+        report = import_tournament(BASE_URL, SLUG, session=session, dry_run=True, include_ballots=False)
+    assert report.blocking == []
+    assert report.format == DebateFormat.BP
+    assert report.debates == 1
 
 
 def test_upstream_401_fails_the_check_with_a_clear_error(client: TestClient) -> None:

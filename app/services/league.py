@@ -33,6 +33,7 @@ from app.models import (
     Team,
     Tournament,
 )
+from app.services.formats import tournament_is
 from app.services.public_site import cache
 from app.services.public_site.brackets import Bracket, derive_brackets
 from app.services.public_site.loaders import institution_refs, tournament_refs
@@ -673,7 +674,7 @@ def candidates(session: Session, season: int) -> list[TournamentRef]:
     )
     rows = [
         t
-        for t in session.exec(select(Tournament)).all()
+        for t in session.exec(select(Tournament).where(tournament_is())).all()
         if t.id not in taken and season_of_tournament(t) == season
     ]
     rows.sort(key=lambda t: (t.date is None, t.date or Date.min, t.name.lower()))

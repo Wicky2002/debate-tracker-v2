@@ -12,11 +12,20 @@ curl -X POST localhost:8000/api/v1/tournaments/import \
 (paired with `TABBYCAT_BASE_URL`) to avoid passing it every time. Both are read by
 `pydantic-settings` from `.env`, so a typo'd variable name is silently ignored.
 
-Tabbycat's model is richer than this app's two-team (prop/opp) schema (e.g. BP-style
-4-team debates, multiple motions per round, arbitrary score criteria), so anything that
-doesn't map is skipped rather than aborting the import — check the response's `skipped`
-list. Importing is a one-shot operation: there's no `tabbycat_id` column to make it
-idempotent, so re-importing the same slug raises a 409.
+Both formats import the same way. The importer reads the first drawn round: four-team
+pairings make it a **British Parliamentary** tournament (OG / OO / CG / CO, stored in the BP
+tables, `format: "bp"` in the report), two-team pairings an Asian / Australs / WSDC one. In
+BP, prelim results come from the team points on each scoresheet (3/2/1/0, i.e. a 1-4
+ranking) and elimination results from who advanced; elimination speeches carry no score.
+Only the open break is tracked in BP: the elimination rounds of side breaks (a novice or
+ESL break) are left out, with a `side_break_rounds_skipped` note naming them.
+
+Tabbycat's model is still richer than either schema (multiple motions per round, arbitrary
+score criteria), so anything that doesn't map is skipped rather than aborting the import —
+check the response's `skipped` list. Importing is a one-shot operation: there's no
+`tabbycat_id` column to make it idempotent, so re-importing the same tab raises a 409. "The
+same tab" means the same Tabbycat site *and* slug: two sites may use one slug, and each
+imports as its own tournament.
 
 ### Identity matching
 

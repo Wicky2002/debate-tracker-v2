@@ -7,6 +7,26 @@ from app.models.ballot import (
     BallotPublicWithScores,
     BallotUpdate,
 )
+from app.models.bp_ballot import (
+    BPBallot,
+    BPBallotCreate,
+    BPBallotPublic,
+    BPBallotPublicWithDetail,
+    BPBallotTeam,
+    BPBallotTeamCreate,
+    BPBallotTeamPublic,
+)
+from app.models.bp_debate import (
+    BPDebate,
+    BPDebateCreate,
+    BPDebatePublic,
+    BPDebateTeam,
+    BPDebateTeamCreate,
+    BPDebateTeamPublic,
+    BPDebateUpdate,
+)
+from app.models.bp_debate_judge import BPDebateJudge, BPDebateJudgeCreate, BPDebateJudgePublic
+from app.models.bp_speaker_score import BPSpeakerScore, BPSpeakerScoreCreate, BPSpeakerScorePublic
 from app.models.debate import Debate, DebateCreate, DebatePublic, DebateUpdate
 from app.models.debate_judge import DebateJudge, DebateJudgeCreate, DebateJudgePublic
 from app.models.debater import Debater, DebaterAdmin, DebaterCreate, DebaterPublic, DebaterUpdate
@@ -15,7 +35,10 @@ from app.models.enums import (
     AccountKind,
     AffiliationRole,
     BillingCycle,
+    BPPosition,
+    BPSide,
     ContactRole,
+    DebateFormat,
     FeedbackSentiment,
     FeedbackStatus,
     InstitutionKind,
@@ -197,6 +220,29 @@ from app.models.user import (
 )
 
 __all__ = [
+    "BPBallot",
+    "BPBallotCreate",
+    "BPBallotPublic",
+    "BPBallotPublicWithDetail",
+    "BPBallotTeam",
+    "BPBallotTeamCreate",
+    "BPBallotTeamPublic",
+    "BPDebate",
+    "BPDebateCreate",
+    "BPDebatePublic",
+    "BPDebateTeam",
+    "BPDebateTeamCreate",
+    "BPDebateTeamPublic",
+    "BPDebateUpdate",
+    "BPDebateJudge",
+    "BPDebateJudgeCreate",
+    "BPDebateJudgePublic",
+    "BPSpeakerScore",
+    "BPSpeakerScoreCreate",
+    "BPSpeakerScorePublic",
+    "BPPosition",
+    "BPSide",
+    "DebateFormat",
     "Ballot",
     "BallotCreate",
     "BallotPublic",

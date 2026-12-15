@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from sqlmodel import Session, select
 
 from app.models import Debate, Debater, Motion, Round, Side, Team, TeamMember, Tournament
+from app.services.formats import TWO_TEAM
 from app.services.public_site import cache
 from app.services.public_site.brackets import Bracket, ElimDebate, ElimRound, derive_brackets
 from app.services.public_site.loaders import person_name, tournament_ref
@@ -138,8 +139,8 @@ def team_finishes(brackets: list[Bracket]) -> dict[int, TeamFinish]:
 
 def _build(session: Session, tournament_id: int) -> TournamentSnapshot | None:
     tournament = session.get(Tournament, tournament_id)
-    if tournament is None:
-        return None
+    if tournament is None or tournament.format != TWO_TEAM:
+        return None  # this is the two-team snapshot; a BP tournament has none
 
     teams = {
         t.id: TeamInfo(id=t.id, name=t.name, institution_id=t.institution_id)

@@ -4,6 +4,7 @@ from sqlmodel import SQLModel, col, func, or_, select
 
 from app.api.deps import SessionDep, get_or_404, merge_errors
 from app.models import (
+    BPSpeakerScore,
     Debater,
     DebaterAdmin,
     DebaterCreate,
@@ -117,6 +118,8 @@ def delete_debater(debater_id: int, session: SessionDep) -> None:
 
     score_count = session.exec(
         select(func.count()).select_from(SpeakerScore).where(SpeakerScore.debater_id == debater_id)
+    ).one() + session.exec(
+        select(func.count()).select_from(BPSpeakerScore).where(BPSpeakerScore.debater_id == debater_id)
     ).one()
     if score_count:
         raise HTTPException(

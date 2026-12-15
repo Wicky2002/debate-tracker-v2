@@ -24,6 +24,7 @@ from app.models import (
     Team,
     TeamMember,
 )
+from app.services.formats import team_is
 from app.services.league import DebaterLeagueEntry, DebaterLeagueSeason, debater_league
 from app.services.public_site import field, scores
 from app.services.public_site.categories import CATEGORIES, SCALES, Category
@@ -215,7 +216,7 @@ def build_public_debater(session: Session, debater: Debater) -> PublicDebater:
 
     # Teams, and every debate those teams played.
     team_rows = session.exec(
-        select(Team).join(TeamMember, TeamMember.team_id == Team.id).where(TeamMember.debater_id == did)
+        select(Team).join(TeamMember, TeamMember.team_id == Team.id).where(TeamMember.debater_id == did, team_is())
     ).all()
     my_team_ids = {t.id for t in team_rows}
     debates = (

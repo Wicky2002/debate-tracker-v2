@@ -13,6 +13,10 @@ from sqlmodel import Session, SQLModel, col, select
 
 from app.models import (
     Ballot,
+    BPBallot,
+    BPDebate,
+    BPDebateJudge,
+    BPSpeakerScore,
     Debate,
     DebateJudge,
     DebaterProfile,
@@ -433,23 +437,35 @@ def delete_info(session: Session, tournament: Tournament) -> DeleteInfo:
         Round.tournament_id == tid
     )
     ballot_ids = select(Ballot.id).where(col(Ballot.debate_id).in_(debate_ids))
+    bp_debate_ids = select(BPDebate.id).join(Round, col(Round.id) == col(BPDebate.round_id)).where(
+        Round.tournament_id == tid
+    )
+    bp_ballot_ids = select(BPBallot.id).where(col(BPBallot.bp_debate_id).in_(bp_debate_ids))
 
     def count(statement) -> int:
         return session.exec(statement).one()
 
+    # A tournament has one format, so one of each pair is always 0.
     return DeleteInfo(
         teams=count(select(func.count()).select_from(Team).where(Team.tournament_id == tid)),
         rounds=count(select(func.count()).select_from(Round).where(Round.tournament_id == tid)),
         debates=count(
             select(func.count()).select_from(Debate).where(col(Debate.id).in_(debate_ids))
-        ),
+        )
+        + count(select(func.count()).select_from(BPDebate).where(col(BPDebate.id).in_(bp_debate_ids))),
         ballots=count(
             select(func.count()).select_from(Ballot).where(col(Ballot.id).in_(ballot_ids))
-        ),
+        )
+        + count(select(func.count()).select_from(BPBallot).where(col(BPBallot.id).in_(bp_ballot_ids))),
         speaker_scores=count(
             select(func.count())
             .select_from(SpeakerScore)
             .where(col(SpeakerScore.ballot_id).in_(ballot_ids))
+        )
+        + count(
+            select(func.count())
+            .select_from(BPSpeakerScore)
+            .where(col(BPSpeakerScore.bp_ballot_id).in_(bp_ballot_ids))
         ),
     )
 
@@ -475,6 +491,12 @@ def delete_tournament(session: Session, tournament: Tournament) -> None:
     ) | set(
         session.exec(select(Ballot.judge_id).where(col(Ballot.debate_id).in_(debate_ids))).all()
     )
+    bp_debate_ids = select(BPDebate.id).join(Round, col(Round.id) == col(BPDebate.round_id)).where(
+        Round.tournament_id == tid
+    )
+    judge_ids |= set(
+        session.exec(select(BPDebateJudge.judge_id).where(col(BPDebateJudge.bp_debate_id).in_(bp_debate_ids))).all()
+    ) | set(session.exec(select(BPBallot.judge_id).where(col(BPBallot.bp_debate_id).in_(bp_debate_ids))).all())
     session.delete(tournament)
     session.flush()
 
@@ -489,6 +511,8 @@ def delete_tournament(session: Session, tournament: Tournament) -> None:
                     col(SpeakerScore.debater_id).in_(debater_ids)
                 )
             ).all()
+        ) | set(
+            session.exec(select(BPSpeakerScore.debater_id).where(col(BPSpeakerScore.debater_id).in_(debater_ids))).all()
         )
         for profile in session.exec(
             select(DebaterProfile).where(
@@ -503,7 +527,9 @@ def delete_tournament(session: Session, tournament: Tournament) -> None:
             ).all()
         ) | set(
             session.exec(select(Ballot.judge_id).where(col(Ballot.judge_id).in_(judge_ids))).all()
-        )
+        ) | set(
+            session.exec(select(BPDebateJudge.judge_id).where(col(BPDebateJudge.judge_id).in_(judge_ids))).all()
+        ) | set(session.exec(select(BPBallot.judge_id).where(col(BPBallot.judge_id).in_(judge_ids))).all())
         for profile in session.exec(
             select(JudgeProfile).where(col(JudgeProfile.judge_id).in_(judge_ids - with_history))
         ).all():

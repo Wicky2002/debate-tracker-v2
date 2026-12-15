@@ -39,7 +39,7 @@ def create_tournament(tournament_in: TournamentCreate, session: SessionDep) -> T
         session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Tournament with this slug already exists",
+            detail="A tournament with this slug already exists for this tab site",
         ) from exc
     session.refresh(tournament)
     return tournament
@@ -129,7 +129,7 @@ def update_tournament(
         session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Tournament with this slug already exists",
+            detail="A tournament with this slug already exists for this tab site",
         ) from exc
     session.refresh(tournament)
     return tournament

@@ -23,6 +23,7 @@ from app.models import (
     TeamMember,
     Tournament,
 )
+from app.services.formats import team_is, tournament_is
 from app.services.stats import core
 
 Stage = Literal["prelim", "elim"]
@@ -217,7 +218,7 @@ def debater_debates(
         session.exec(
             select(Team.tournament_id)
             .join(TeamMember, TeamMember.team_id == Team.id)
-            .where(TeamMember.debater_id == debater_id)
+            .where(TeamMember.debater_id == debater_id, team_is())
         ).all()
     )
     if not tournament_ids:
@@ -293,7 +294,7 @@ def debater_teams(session: Session, debater_id: int) -> list[DebaterTeam]:
         select(Team, Tournament)
         .join(TeamMember, TeamMember.team_id == Team.id)
         .join(Tournament, Team.tournament_id == Tournament.id)
-        .where(TeamMember.debater_id == debater_id)
+        .where(TeamMember.debater_id == debater_id, tournament_is())
     ).all()
     rows = sorted(rows, key=lambda row: (*_tournament_order(row[1]), row[0].id))
     return [
@@ -452,7 +453,7 @@ def tournament_averages(session: Session) -> list[TournamentAverage]:
     stats = {tournament_id: (avg, count) for tournament_id, avg, count in rows}
 
     results = []
-    for tournament in sorted(session.exec(select(Tournament)).all(), key=_tournament_order):
+    for tournament in sorted(session.exec(select(Tournament).where(tournament_is())).all(), key=_tournament_order):
         avg, count = stats.get(tournament.id, (None, 0))
         results.append(
             TournamentAverage(

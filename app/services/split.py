@@ -18,6 +18,10 @@ from sqlmodel import Session, SQLModel, col, func, select, update
 
 from app.models import (
     Ballot,
+    BPBallot,
+    BPDebate,
+    BPDebateJudge,
+    BPSpeakerScore,
     Debate,
     DebateJudge,
     Debater,
@@ -187,6 +191,17 @@ def _debater_counts(session: Session, debater_id: int) -> dict[int, dict[str, in
         .where(SpeakerScore.debater_id == debater_id)
         .group_by(Round.tournament_id),
     )
+    bp_speeches = _grouped(
+        session,
+        select(Round.tournament_id, func.count(BPSpeakerScore.id))
+        .join(BPBallot, BPBallot.id == BPSpeakerScore.bp_ballot_id)
+        .join(BPDebate, BPDebate.id == BPBallot.bp_debate_id)
+        .join(Round, Round.id == BPDebate.round_id)
+        .where(BPSpeakerScore.debater_id == debater_id)
+        .group_by(Round.tournament_id),
+    )
+    for tid, n in bp_speeches.items():
+        speeches[tid] = speeches.get(tid, 0) + n
     return _merge_counts(teams=teams, speeches=speeches)
 
 
@@ -205,6 +220,16 @@ def _scores_in(debater_id: int, tournament_ids: set[int]):
     )
 
 
+def _bp_scores_in(debater_id: int, tournament_ids: set[int]):
+    return (
+        select(BPSpeakerScore)
+        .join(BPBallot, BPBallot.id == BPSpeakerScore.bp_ballot_id)
+        .join(BPDebate, BPDebate.id == BPBallot.bp_debate_id)
+        .join(Round, Round.id == BPDebate.round_id)
+        .where(BPSpeakerScore.debater_id == debater_id, col(Round.tournament_id).in_(tournament_ids))
+    )
+
+
 def split_debater(session: Session, debater_id: int, request: DebaterSplitRequest) -> SplitResult:
     source = _load(session, Debater, debater_id)
     chosen = _validate(debater_id, request, set(_debater_counts(session, debater_id)), "debater")
@@ -213,11 +238,15 @@ def split_debater(session: Session, debater_id: int, request: DebaterSplitReques
         _load(session, Institution, request.new.institution_id)
 
     scores = session.exec(_scores_in(debater_id, chosen)).all()
+    bp_scores = session.exec(_bp_scores_in(debater_id, chosen)).all()
     if target is not None:
         target_ballots = set(
             session.exec(select(SpeakerScore.ballot_id).where(SpeakerScore.debater_id == target.id)).all()
         )
-        if target_ballots & {s.ballot_id for s in scores}:
+        target_bp_ballots = set(
+            session.exec(select(BPSpeakerScore.bp_ballot_id).where(BPSpeakerScore.debater_id == target.id)).all()
+        )
+        if target_ballots & {s.ballot_id for s in scores} or target_bp_ballots & {s.bp_ballot_id for s in bp_scores}:
             raise MergeConflict(
                 f"{_label(target)} has scores on the same ballots, so they spoke as a different person in those debates"
             )
@@ -248,7 +277,7 @@ def split_debater(session: Session, debater_id: int, request: DebaterSplitReques
                 member.debater_id = target.id
                 target_teams.add(member.team_id)
                 session.add(member)
-        for score in scores:
+        for score in [*scores, *bp_scores]:
             score.debater_id = target.id
             session.add(score)
         for profile in session.exec(
@@ -260,7 +289,7 @@ def split_debater(session: Session, debater_id: int, request: DebaterSplitReques
             target_name=_label(target),
             created=created,
             dry_run=request.dry_run,
-            moved={"tournaments": len(chosen), "teams": len(members), "speeches": len(scores)},
+            moved={"tournaments": len(chosen), "teams": len(members), "speeches": len(scores) + len(bp_scores)},
         )
         return _finish(session, result, request.dry_run)
     except Exception:
@@ -282,7 +311,23 @@ def _judge_counts(session: Session, judge_id: int) -> dict[int, dict[str, int]]:
             .group_by(Round.tournament_id),
         )
 
-    return _merge_counts(panels=by_tournament(DebateJudge), ballots=by_tournament(Ballot))
+    def bp_by_tournament(model) -> dict[int, int]:
+        return _grouped(
+            session,
+            select(Round.tournament_id, func.count(model.id))
+            .join(BPDebate, BPDebate.id == model.bp_debate_id)
+            .join(Round, Round.id == BPDebate.round_id)
+            .where(model.judge_id == judge_id)
+            .group_by(Round.tournament_id),
+        )
+
+    def added(a: dict[int, int], b: dict[int, int]) -> dict[int, int]:
+        return {tid: a.get(tid, 0) + b.get(tid, 0) for tid in a.keys() | b.keys()}
+
+    return _merge_counts(
+        panels=added(by_tournament(DebateJudge), bp_by_tournament(BPDebateJudge)),
+        ballots=added(by_tournament(Ballot), bp_by_tournament(BPBallot)),
+    )
 
 
 def split_info_judge(session: Session, judge_id: int) -> list[SplitTournament]:
@@ -305,14 +350,35 @@ def split_judge(session: Session, judge_id: int, request: JudgeSplitRequest) -> 
             .where(model.judge_id == judge_id, col(Round.tournament_id).in_(chosen))
         ).all()
 
+    def bp_rows(model):
+        return session.exec(
+            select(model)
+            .join(BPDebate, BPDebate.id == model.bp_debate_id)
+            .join(Round, Round.id == BPDebate.round_id)
+            .where(model.judge_id == judge_id, col(Round.tournament_id).in_(chosen))
+        ).all()
+
     panels, ballots = rows(DebateJudge), rows(Ballot)
+    bp_panels, bp_ballots = bp_rows(BPDebateJudge), bp_rows(BPBallot)
     if target is not None:
         debates = {p.debate_id for p in panels} | {b.debate_id for b in ballots}
-        clash = session.exec(
-            select(DebateJudge.id).where(DebateJudge.judge_id == target.id, col(DebateJudge.debate_id).in_(debates))
-        ).first() or session.exec(
-            select(Ballot.id).where(Ballot.judge_id == target.id, col(Ballot.debate_id).in_(debates))
-        ).first()
+        bp_debates = {p.bp_debate_id for p in bp_panels} | {b.bp_debate_id for b in bp_ballots}
+        clash = (
+            session.exec(
+                select(DebateJudge.id).where(DebateJudge.judge_id == target.id, col(DebateJudge.debate_id).in_(debates))
+            ).first()
+            or session.exec(
+                select(Ballot.id).where(Ballot.judge_id == target.id, col(Ballot.debate_id).in_(debates))
+            ).first()
+            or session.exec(
+                select(BPDebateJudge.id).where(
+                    BPDebateJudge.judge_id == target.id, col(BPDebateJudge.bp_debate_id).in_(bp_debates)
+                )
+            ).first()
+            or session.exec(
+                select(BPBallot.id).where(BPBallot.judge_id == target.id, col(BPBallot.bp_debate_id).in_(bp_debates))
+            ).first()
+        )
         if clash is not None:
             raise MergeConflict(f"{_label(target)} sat on the same panels, so they are a different person")
 
@@ -322,7 +388,7 @@ def split_judge(session: Session, judge_id: int, request: JudgeSplitRequest) -> 
             target = Judge(**_person_fields(source, request.new))
             session.add(target)
             session.flush()
-        for row in [*panels, *ballots]:
+        for row in [*panels, *ballots, *bp_panels, *bp_ballots]:
             row.judge_id = target.id
             session.add(row)
         feedback = session.exec(
@@ -339,7 +405,12 @@ def split_judge(session: Session, judge_id: int, request: JudgeSplitRequest) -> 
             target_name=_label(target),
             created=created,
             dry_run=request.dry_run,
-            moved={"tournaments": len(chosen), "panels": len(panels), "ballots": len(ballots), "feedback": feedback},
+            moved={
+                "tournaments": len(chosen),
+                "panels": len(panels) + len(bp_panels),
+                "ballots": len(ballots) + len(bp_ballots),
+                "feedback": feedback,
+            },
         )
         return _finish(session, result, request.dry_run)
     except Exception:
@@ -460,6 +531,13 @@ def _people_moving_school(
         .join(Judge, Judge.id == DebateJudge.judge_id)
         .join(Debate, Debate.id == DebateJudge.debate_id)
         .join(Round, Round.id == Debate.round_id)
+        .where(Judge.institution_id == institution_id)
+        .distinct()
+    ).all() + session.exec(
+        select(BPDebateJudge.judge_id, Round.tournament_id)
+        .join(Judge, Judge.id == BPDebateJudge.judge_id)
+        .join(BPDebate, BPDebate.id == BPDebateJudge.bp_debate_id)
+        .join(Round, Round.id == BPDebate.round_id)
         .where(Judge.institution_id == institution_id)
         .distinct()
     ).all():

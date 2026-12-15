@@ -1,8 +1,29 @@
 # AGENTS.md
 
-FastAPI + SQLModel backend for tracking debate tournaments (Asian/Australs/WSDC two-team
-format, prop vs. opp). Postgres-backed via `DATABASE_URL` in `.env`; falls back to
-in-memory SQLite (`sqlite://`) if unset.
+FastAPI + SQLModel backend for tracking debate tournaments. Postgres-backed via
+`DATABASE_URL` in `.env`; falls back to in-memory SQLite (`sqlite://`) if unset.
+
+**Two formats, one per tournament** (`Tournament.format`, `DebateFormat`):
+
+- **Two-team** (Asian / Australs / WSDC, prop vs. opp): `Debate`, `DebateJudge`, `Ballot`,
+  `SpeakerScore` and everything built on them (results, stats, profiles, brackets, the Schools
+  League, the public site). This is the default and the original stack.
+- **BP** (British Parliamentary: OG / OO / CG / CO, two speakers a team, no reply): a parallel
+  stack, `BPDebate` + `BPDebateTeam` (each team's side and result), `BPDebateJudge`, `BPBallot` +
+  `BPBallotTeam` (one judge's ranking) and `BPSpeakerScore`. A BP debate has no winner: prelims
+  rank the four teams 1-4 for 3/2/1/0 points; elimination rounds usually record only who
+  advanced, so `advanced` is set and rank / points stay None rather than inventing a placement.
+  `app/services/bp.py` holds the one copy of the result rules (`recompute_bp_result`).
+- Tournaments, rounds, motions, teams, team members, debaters, judges and schools are
+  **shared**: a person who debates both formats is one `Debater`. The fork is only at the debate
+  layer, so the two-team code never sees a BP row. **A query that reads teams, team members or
+  tournaments across the board must say which format it means** (see "Formats on the public site").
+- `Tournament.slug` is unique per Tabbycat site (`uq_tournament_source` on `(base_url, slug)`,
+  NULLS NOT DISTINCT), not globally: `apiitisdc2026` is the schools ISDC on one site and the
+  university IUDC on another. `tabbycat.find_imported_tournament` is the lookup (host compared
+  case-insensitively, scheme and trailing slash ignored).
+- Existing databases need `make db-bp-format` once (adds the column and enum, swaps the slug
+  index for the per-site constraint, creates the BP tables); it is idempotent.
 
 ## Setup & running
 
@@ -228,11 +249,19 @@ is covered automatically, and a new public write must be added there deliberatel
   `DELETE /tournaments/{id}` also drops the profiles of debaters / judges left with no history.
   Profiles still go stale after any results write until `POST /stats/refresh`.
 - `app/services/tabbycat.py` — importer that pulls a tournament from a
-  [Tabbycat](https://tabbycat.readthedocs.io) instance. Tabbycat's model (BP-style 4-team
-  debates, multiple motions per round, arbitrary scoring criteria) is richer than this
-  app's two-team schema, so anything that doesn't map is skipped, not aborted — see the
-  `skipped` list in `ImportReport`. There is no `tabbycat_id` column, so re-importing the
-  same slug is not idempotent and raises `409`.
+  [Tabbycat](https://tabbycat.readthedocs.io) instance. **The draw decides the format**: before
+  anything is created it fetches the rounds list and the first drawn round's pairings (kept and
+  reused by the round loop, so no extra request); a four-team pairing makes it BP
+  (`ImportReport.format`, `bp_format` info). Schools, teams, people, rounds and motions go through
+  the same code and identity matching for both; only the pairings differ (`_import_bp_pairing` /
+  `_import_bp_ballots`, the BP counterparts of the two-team path, same scoresheet selection: the
+  latest version per judge, a consensus sheet credited to the chair). A BP sheet's team `points`
+  give the rank (4 - points); an elim sheet without points gives `advanced` from `win`; elim
+  speeches carry no score and store nothing. A BP team needs two speakers for `team_size`. A
+  stray four-team pairing in a two-team tab is still skipped (`bp_debate`). Anything else that
+  doesn't map is skipped, not aborted — see the `skipped` list in `ImportReport`. There is no
+  `tabbycat_id` column, so re-importing the same tab (same site and slug) is not idempotent and
+  raises `409`.
   - `ImportReport.issues` is the structured version: `ImportIssue {severity, code, message,
     kind?, upstream_url?, candidates, suggested}`. `blocking` (already imported, BP-only,
     override target gone) makes a real import roll back and raise `ImportBlocked` (422 on
@@ -494,5 +523,9 @@ Deliberate choices, mostly inherited from the Java app (v1):
   quartiles in the global distribution.
 - Tournament stats are computed per request; debater/judge profiles are materialized by
   `POST /stats/refresh` and go stale after merges or imports until it is re-run.
+- **Every figure above is two-team only.** Profiles, ranks, percentiles, field means and the
+  Schools League are computed from the two-team tables, so importing a BP tournament changes
+  none of them. BP speaks (~75 on a 100 scale, two a side) aren't comparable with two-team
+  speaks; BP figures get their own pages rather than being folded in.
 
 Production access (Vercel, Neon), deploy checks and past outages: see `instructions.md`.
