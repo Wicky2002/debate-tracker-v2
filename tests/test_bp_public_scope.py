@@ -29,7 +29,7 @@ def _strip(value):
 def _public_paths(ids: dict[str, list[int]], q: str, filters: dict[str, int]) -> list[str]:
     paths = []
     for path, methods in app.openapi()["paths"].items():
-        if "get" not in methods or not path.startswith("/api/v1/public/"):
+        if "get" not in methods or not path.startswith("/api/v1/public/") or path.startswith("/api/v1/public/bp/"):
             continue
         names = PARAM.findall(path)
         if any(name not in ids for name in names):

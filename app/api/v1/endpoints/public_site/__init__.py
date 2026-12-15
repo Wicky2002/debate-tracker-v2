@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1.endpoints.public_site import (
+    bp,
     debaters,
     debates,
     institutions,
@@ -24,3 +25,4 @@ router.include_router(institutions.router)
 router.include_router(search.router)
 router.include_router(overview.router)
 router.include_router(league.router)
+router.include_router(bp.router)
