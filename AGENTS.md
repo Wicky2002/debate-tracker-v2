@@ -173,6 +173,25 @@ is covered automatically, and a new public write must be added there deliberatel
   - `team_standings` ranks by prelim wins then total speaks (Tabbycat order), not average speaks.
   - `make db-indexes` (`scripts/db.py indexes`) adds the model indexes missing from an existing
     database; `create_all` never adds indexes to existing tables. Create-if-not-exists only.
+- **Formats on the public site.** Every page above is two-team only. `app/services/formats.py` scopes
+  the shared tables: `tournament_is()` / `team_is()` for tournaments and teams, and `bp_only_debater()` /
+  `bp_only_judge()` / `bp_only_institution()` for people and schools seen only at BP tournaments, who are
+  left out of the two-team lists, search, counts and rosters and 404 on its detail pages
+  (`deps.get_public_or_404`). The two-team snapshot of a BP tournament is None. Anyone with any two-team
+  history keeps their two-team page, which shows only their two-team record.
+  `tests/test_bp_public_scope.py` walks every `/public` GET before and after adding a BP tournament that
+  shares a debater, a judge and a school, and requires no change: a new public query over teams,
+  members or tournaments that forgets its format fails it.
+- **BP pages** (`app/services/public_site/bp.py`, `GET /public/bp/tournaments[/{id}]`,
+  `/public/bp/{debates|debaters|judges|institutions}/{id}`) mirror the two-team pages with a BP result
+  in place of a win: rank (1st-4th) and 3/2/1/0 points in prelims, `advanced` in elims, `Placings`
+  counts and per-bench (`SideCell`: OG / OO / CG / CO) figures in place of the prop / opp split.
+  Standings rank by prelim points then total speaks; the tab counts prelim speeches with the two-team
+  minimum; a speech is the mean over counted ballots and an iron counts once at the higher score;
+  finishes follow the two-team bracket depths (the final's advancing team is champion, the other
+  three finalists). `bp_tournament()` is cached like the two-team snapshot (`("bp_tournament", id)`)
+  and the debater, judge and school pages read per-tournament figures from it. A person or school with
+  no BP history 404s there. Only the open break is imported (`side_break_rounds_skipped`).
 - **DC Wrapped** (`app/services/wrapped.py`, `GET /api/v1/wrapped/{debater|judge}?email=`): the one open
   read that takes a personal field as input. It matches `lower(trim(email))`, prefers the record with the most
   rounds when an unmerged duplicate shares the email, and returns the public page plus profile figures the page
@@ -263,7 +282,7 @@ is covered automatically, and a new public write must be added there deliberatel
   `tabbycat_id` column, so re-importing the same tab (same site and slug) is not idempotent and
   raises `409`.
   - `ImportReport.issues` is the structured version: `ImportIssue {severity, code, message,
-    kind?, upstream_url?, candidates, suggested}`. `blocking` (already imported, BP-only,
+    kind?, upstream_url?, candidates, suggested}`. `blocking` (already imported, no debates,
     override target gone) makes a real import roll back and raise `ImportBlocked` (422 on
     `/tournaments/import`); `decision` is a school with no exact key match but a fuzzy one
     (`school_similar`, see below) or a new person with a namesake (`person_namesake`) or whose
