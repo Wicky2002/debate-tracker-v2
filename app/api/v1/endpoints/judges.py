@@ -5,6 +5,8 @@ from sqlmodel import SQLModel, func, select
 from app.api.deps import SessionDep, get_or_404, merge_errors
 from app.models import (
     Ballot,
+    BPBallot,
+    BPDebateJudge,
     DebateJudge,
     Institution,
     Judge,
@@ -95,9 +97,11 @@ def delete_judge(judge_id: int, session: SessionDep) -> None:
 
     ballot_count = session.exec(
         select(func.count()).select_from(Ballot).where(Ballot.judge_id == judge_id)
-    ).one()
+    ).one() + session.exec(select(func.count()).select_from(BPBallot).where(BPBallot.judge_id == judge_id)).one()
     panel_count = session.exec(
         select(func.count()).select_from(DebateJudge).where(DebateJudge.judge_id == judge_id)
+    ).one() + session.exec(
+        select(func.count()).select_from(BPDebateJudge).where(BPDebateJudge.judge_id == judge_id)
     ).one()
     if ballot_count or panel_count:
         raise HTTPException(

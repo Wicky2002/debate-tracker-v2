@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query
 
-from app.api.deps import SessionDep, get_or_404
+from app.api.deps import SessionDep, get_public_or_404
 from app.models import Debater
 from app.services.public_site import debater as debater_page
 from app.services.public_site import lists
@@ -34,4 +34,4 @@ def list_public_debaters(
 
 @router.get("/{debater_id}", response_model=debater_page.PublicDebater)
 def get_public_debater(debater_id: int, session: SessionDep) -> debater_page.PublicDebater:
-    return debater_page.build_public_debater(session, get_or_404(session, Debater, debater_id))
+    return debater_page.build_public_debater(session, get_public_or_404(session, Debater, debater_id))

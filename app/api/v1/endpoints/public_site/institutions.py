@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query
 
-from app.api.deps import SessionDep, get_or_404
+from app.api.deps import SessionDep, get_public_or_404
 from app.models import Institution
 from app.services.public_site import institution as institution_page
 from app.services.public_site import lists
@@ -26,4 +26,4 @@ def list_public_institutions(
 
 @router.get("/{institution_id}", response_model=institution_page.PublicInstitution)
 def get_public_institution(institution_id: int, session: SessionDep) -> institution_page.PublicInstitution:
-    return institution_page.build_public_institution(session, get_or_404(session, Institution, institution_id))
+    return institution_page.build_public_institution(session, get_public_or_404(session, Institution, institution_id))

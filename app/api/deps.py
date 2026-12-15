@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.db.session import get_session
 from app.models import User, UserRole
 from app.services.auth import resolve_session
+from app.services.formats import two_team_visible
 from app.services.merge import MergeConflict, MergeInvalid, MergeNotFound
 from app.services.results import ResultsConflict, ResultsInvalid
 
@@ -19,6 +20,18 @@ ModelType = TypeVar("ModelType", bound=SQLModel)
 
 def get_or_404(session: Session, model: type[ModelType], id: int) -> ModelType:
     obj = session.get(model, id)
+    if obj is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{model.__name__} {id} not found",
+        )
+    return obj
+
+
+def get_public_or_404(session: Session, model: type[ModelType], id: int) -> ModelType:
+    """`get_or_404` for the public two-team pages of debaters, judges and schools: someone seen
+    only at BP tournaments has no two-team page yet, so they 404 like an unknown id."""
+    obj = two_team_visible(session, model, id)
     if obj is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

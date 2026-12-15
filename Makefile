@@ -1,4 +1,4 @@
-.PHONY: dev prod test user import-registrations db-create db-indexes db-seed db-drop db-truncate db-reset
+.PHONY: dev prod test user import-registrations db-create db-indexes db-bp-format db-seed db-drop db-truncate db-reset
 
 dev:
 	.venv/bin/gunicorn app.main:app -k uvicorn_worker.UvicornWorker -w 2 --reload
@@ -30,6 +30,10 @@ db-create:
 # Adds the model indexes missing from an existing database (create-if-not-exists, non-destructive).
 db-indexes:
 	PYTHONPATH=. .venv/bin/python scripts/db.py indexes
+
+# One-off, before deploying the BP release: tournament.format + per-site slug uniqueness + BP tables.
+db-bp-format:
+	PYTHONPATH=. .venv/bin/python scripts/db.py bp-format
 
 db-seed:
 	PYTHONPATH=. .venv/bin/python scripts/db.py seed

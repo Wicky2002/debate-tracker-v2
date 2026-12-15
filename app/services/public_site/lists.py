@@ -22,6 +22,7 @@ from app.models import (
     Team,
     Tournament,
 )
+from app.services.formats import bp_only_debater, bp_only_institution, bp_only_judge, tournament_is
 from app.services.public_site import field
 from app.services.public_site.brackets import derive_brackets
 from app.services.public_site.loaders import institution_ref, institution_refs, team_refs, tournament_ref
@@ -104,6 +105,7 @@ def list_debaters(
         .join(latest, latest.c.debater_id == Debater.id, isouter=True)
         .join(Institution, school == Institution.id, isouter=True)
         .join(DebaterProfile, DebaterProfile.debater_id == Debater.id, isouter=True)
+        .where(~bp_only_debater())
     )
     if q and q.strip():
         base = base.where(name.icontains(q.strip(), autoescape=True))
@@ -205,6 +207,7 @@ def list_judges(
         select(Judge, Institution, JudgeProfile)
         .join(Institution, Judge.institution_id == Institution.id, isouter=True)
         .join(JudgeProfile, JudgeProfile.judge_id == Judge.id, isouter=True)
+        .where(~bp_only_judge())
     )
     if q and q.strip():
         base = base.where(name.icontains(q.strip(), autoescape=True))
@@ -280,7 +283,7 @@ def list_institutions(
     limit: int,
 ) -> InstitutionList:
     aggregates = field.institution_aggregates(session).by_id
-    statement = select(Institution)
+    statement = select(Institution).where(~bp_only_institution())
     if q and q.strip():
         statement = statement.where(
             col(Institution.name).icontains(q.strip(), autoescape=True)
@@ -351,7 +354,11 @@ def list_tournaments(
         .subquery()
     )
     sort_columns = {"date": Tournament.date, "name": Tournament.name, "teams": team_count.c.n}
-    base = select(Tournament, team_count.c.n).join(team_count, team_count.c.tid == Tournament.id, isouter=True)
+    base = (
+        select(Tournament, team_count.c.n)
+        .join(team_count, team_count.c.tid == Tournament.id, isouter=True)
+        .where(tournament_is())
+    )
     if q and q.strip():
         base = base.where(
             col(Tournament.name).icontains(q.strip(), autoescape=True)

@@ -29,6 +29,7 @@ from app.models import (
     SpeakerScore,
     Team,
 )
+from app.services.formats import bp_only_debater, bp_only_judge, team_is
 from app.services.public_site import cache
 from app.services.public_site.schools import latest_team_school, school_id
 from app.services.public_site.snapshots import elim_rounds_by_tournament, team_finishes
@@ -281,7 +282,7 @@ def _build_institution_aggregates(session: Session) -> InstitutionAggregates:
 
     for iid, teams, tournaments in session.exec(
         select(Team.institution_id, func.count(Team.id), func.count(func.distinct(Team.tournament_id)))
-        .where(Team.institution_id.is_not(None))
+        .where(Team.institution_id.is_not(None), team_is())
         .group_by(Team.institution_id)
     ).all():
         agg(iid).teams = teams
@@ -292,12 +293,14 @@ def _build_institution_aggregates(session: Session) -> InstitutionAggregates:
         select(effective, func.count())
         .select_from(Debater)
         .join(latest, latest.c.debater_id == Debater.id, isouter=True)
-        .where(effective.is_not(None))
+        .where(effective.is_not(None), ~bp_only_debater())
         .group_by(effective)
     ).all():
         agg(iid).debaters = count
     for iid, count in session.exec(
-        select(Judge.institution_id, func.count()).where(Judge.institution_id.is_not(None)).group_by(Judge.institution_id)
+        select(Judge.institution_id, func.count())
+        .where(Judge.institution_id.is_not(None), ~bp_only_judge())
+        .group_by(Judge.institution_id)
     ).all():
         agg(iid).judges = count
 

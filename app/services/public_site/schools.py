@@ -4,15 +4,17 @@ roster and counts, the debater list (column and filter) and search.
 A debater's school is `Debater.institution_id`, else the institution of their most recent team
 that has one (by tournament date, undated last, then newest tournament, then newest team).
 Imported debaters usually have no school of their own, so the fallback is the common case.
+Two-team teams come first: a school debater who later debates BP for a university keeps their
+school; a debater with only BP teams gets the university.
 
 `latest_team_school()` is a grouped subquery (a window function, no per-row queries) to
 outer-join on `debater_id`; `school_id()` is the effective-school expression over it."""
 
-from sqlalchemy import ColumnElement
+from sqlalchemy import ColumnElement, case
 from sqlalchemy.sql.selectable import Subquery
 from sqlmodel import Session, func, select
 
-from app.models import Debater, Team, TeamMember, Tournament
+from app.models import DebateFormat, Debater, Team, TeamMember, Tournament
 
 
 def latest_team_school() -> Subquery:
@@ -23,7 +25,12 @@ def latest_team_school() -> Subquery:
             func.row_number()
             .over(
                 partition_by=TeamMember.debater_id,
-                order_by=(Tournament.date.desc().nulls_last(), Tournament.id.desc(), Team.id.desc()),
+                order_by=(
+                    case((Tournament.format == DebateFormat.TWO_TEAM, 0), else_=1),
+                    Tournament.date.desc().nulls_last(),
+                    Tournament.id.desc(),
+                    Team.id.desc(),
+                ),
             )
             .label("rn"),
         )

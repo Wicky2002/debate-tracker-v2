@@ -33,6 +33,41 @@ def indexes() -> None:
     print(f"{created} index(es) created.")
 
 
+# The BP release changes one existing table, which `create_all` can't do: `tournament` gets a
+# `format` column, and its slug becomes unique per Tabbycat site instead of globally. Labels are
+# the enum member *names* (how SQLModel stores enums). One transaction, safe to re-run.
+BP_FORMAT_SQL = [
+    """
+    DO $$ BEGIN
+        CREATE TYPE debateformat AS ENUM ('TWO_TEAM', 'BP');
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END $$
+    """,
+    "ALTER TABLE tournament ADD COLUMN IF NOT EXISTS format debateformat NOT NULL DEFAULT 'TWO_TEAM'",
+    "DROP INDEX IF EXISTS ix_tournament_slug",
+    "CREATE INDEX IF NOT EXISTS ix_tournament_slug ON tournament (slug)",
+    """
+    DO $$ BEGIN
+        ALTER TABLE tournament ADD CONSTRAINT uq_tournament_source UNIQUE NULLS NOT DISTINCT (base_url, slug);
+    EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL;
+    END $$
+    """,
+]
+
+
+def bp_format() -> None:
+    """Brings an existing database up to the BP release: the `tournament` changes above, then
+    `create_all` for the new BP tables. Run it before deploying the code that needs them."""
+    if engine.dialect.name != "postgresql":
+        raise SystemExit("bp-format is for an existing Postgres database; SQLite is created fresh by `create`.")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
+        for statement in BP_FORMAT_SQL:
+            conn.exec_driver_sql(statement)
+    SQLModel.metadata.create_all(engine)
+    print("tournament.format and per-site slug uniqueness in place; BP tables created.")
+
+
 def drop() -> None:
     if engine.dialect.name == "postgresql":
         # `drop_all` only knows tables whose models are loaded, so a leftover table with an FK
@@ -76,6 +111,7 @@ def reset() -> None:
 COMMANDS = {
     "create": create,
     "indexes": indexes,
+    "bp-format": bp_format,
     "drop": drop,
     "truncate": truncate,
     "seed": seed,

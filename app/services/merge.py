@@ -12,6 +12,9 @@ from sqlmodel import Session, SQLModel, delete, or_, select, update
 
 from app.models import (
     Ballot,
+    BPBallot,
+    BPDebateJudge,
+    BPSpeakerScore,
     DebateJudge,
     Debater,
     DebaterProfile,
@@ -115,12 +118,22 @@ def _merge_debater_into(session: Session, source_id: int, target_id: int) -> Deb
             f"Debaters {source_id} and {target_id} both have scores on the same ballot, "
             f"so they spoke as different people in one debate"
         )
+    source_bp = set(session.exec(select(BPSpeakerScore.bp_ballot_id).where(BPSpeakerScore.debater_id == source_id)).all())
+    target_bp = set(session.exec(select(BPSpeakerScore.bp_ballot_id).where(BPSpeakerScore.debater_id == target_id)).all())
+    if source_bp & target_bp:
+        raise MergeConflict(
+            f"Debaters {source_id} and {target_id} both have scores on the same BP ballot, "
+            f"so they spoke as different people in one debate"
+        )
 
     target_team_ids = set(
         session.exec(select(TeamMember.team_id).where(TeamMember.debater_id == target_id)).all()
     )
     session.exec(
         update(SpeakerScore).where(SpeakerScore.debater_id == source_id).values(debater_id=target_id)
+    )
+    session.exec(
+        update(BPSpeakerScore).where(BPSpeakerScore.debater_id == source_id).values(debater_id=target_id)
     )
     for member in session.exec(select(TeamMember).where(TeamMember.debater_id == source_id)).all():
         if member.team_id in target_team_ids:
@@ -227,9 +240,25 @@ def _merge_judge_into(session: Session, source_id: int, target_id: int) -> Judge
             f"Judges {source_id} and {target_id} both submitted a ballot for the same debate"
         )
 
+    def bp_debate_ids(model, judge_id: int) -> set[int]:
+        return set(session.exec(select(model.bp_debate_id).where(model.judge_id == judge_id)).all())
+
+    if bp_debate_ids(BPDebateJudge, source_id) & bp_debate_ids(BPDebateJudge, target_id):
+        raise MergeConflict(
+            f"Judges {source_id} and {target_id} sat on the same BP panel, so they are different people"
+        )
+    if bp_debate_ids(BPBallot, source_id) & bp_debate_ids(BPBallot, target_id):
+        raise MergeConflict(
+            f"Judges {source_id} and {target_id} both submitted a ballot for the same BP debate"
+        )
+
     session.exec(update(Ballot).where(Ballot.judge_id == source_id).values(judge_id=target_id))
     session.exec(
         update(DebateJudge).where(DebateJudge.judge_id == source_id).values(judge_id=target_id)
+    )
+    session.exec(update(BPBallot).where(BPBallot.judge_id == source_id).values(judge_id=target_id))
+    session.exec(
+        update(BPDebateJudge).where(BPDebateJudge.judge_id == source_id).values(judge_id=target_id)
     )
     session.exec(update(Feedback).where(Feedback.judge_id == source_id).values(judge_id=target_id))
     _merge_judge_registry(session, source_id, target_id)

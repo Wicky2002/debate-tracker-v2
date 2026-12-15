@@ -1,8 +1,11 @@
 """Import a tournament from a Tabbycat instance into the local schema.
 
-Tabbycat's model is richer than this app's two-team (prop/opp) schema, so records that
-don't fit (BP-style debates, extra motions, unmatched score criteria, etc.) are skipped
-rather than aborting the whole import; every skip is recorded on ``ImportReport.skipped``.
+The draw decides the format: two-team tabs become `Debate` rows, BP (four-team) tabs
+`BPDebate` rows; everything above the debate (schools, teams, people, rounds, motions)
+goes through the same code and the same identity matching. Tabbycat's model is still richer
+than either schema, so records that don't fit (extra motions, unmatched score criteria, byes,
+etc.) are skipped rather than aborting the whole import; every skip is recorded on
+``ImportReport.skipped``.
 """
 
 import hashlib
@@ -25,6 +28,16 @@ from app.core.config import settings
 from app.db.session import engine
 from app.models import (
     Ballot,
+    BPBallot,
+    BPBallotTeam,
+    BPDebate,
+    BPDebateJudge,
+    BPDebateTeam,
+    BPPosition,
+    BPSide,
+    BPSpeakerScore,
+    BPSpeakerScoreCreate,
+    DebateFormat,
     Debate,
     DebateJudge,
     Debater,
@@ -41,6 +54,7 @@ from app.models import (
     Tournament,
 )
 from app.services.institutions import find_matching_institution, school_relation, similar_institutions
+from app.services.bp import recompute_bp_result
 from app.services.results import recompute_debate_winner
 from app.services.text import (
     institution_key,
@@ -84,11 +98,33 @@ class TabbycatImportError(Exception):
 
 
 class TournamentAlreadyExists(Exception):
-    """A local tournament with the requested slug already exists."""
+    """This tab (same Tabbycat site and slug) is already imported."""
 
-    def __init__(self, slug: str) -> None:
-        super().__init__(f"Tournament with slug '{slug}' already exists")
+    def __init__(self, slug: str, base_url: str | None = None) -> None:
+        where = f" from {base_url}" if base_url else ""
+        super().__init__(f"Tournament with slug '{slug}'{where} already exists")
         self.slug = slug
+        self.base_url = base_url
+
+
+def tab_site(base_url: str | None) -> str | None:
+    """A Tabbycat site's identity: its host, lower-cased ("https://X.calicotab.com/" ->
+    "x.calicotab.com"), so a scheme or trailing-slash difference isn't a different site."""
+    if not base_url:
+        return None
+    text = base_url.strip().lower()
+    text = text.split("://", 1)[-1]
+    return text.split("/", 1)[0] or None
+
+
+def find_imported_tournament(session: Session, base_url: str | None, slug: str) -> "Tournament | None":
+    """The local tournament imported from this tab, if any. A slug is only unique within one
+    Tabbycat site: `apiitisdc2026` is the schools ISDC on one site and the IUDC on another."""
+    site = tab_site(base_url)
+    for tournament in session.exec(select(Tournament).where(Tournament.slug == slug)).all():
+        if tab_site(tournament.base_url) == site:
+            return tournament
+    return None
 
 
 class ImportBlocked(Exception):
@@ -165,6 +201,8 @@ class ImportReport(BaseModel):
     tournament_id: int | None = None
     tournament_name: str | None = None
     tournament_abbr: str | None = None
+    # Two-team or BP, read from the draw (None when the run stopped before deciding).
+    format: DebateFormat | None = None
     institutions: int = 0
     teams: int = 0
     debaters: int = 0
@@ -1007,6 +1045,296 @@ def _import_ballots(
         logger.info("debate %s: %d ballot(s), %d score(s)", debate.id, debate_ballots, debate_scores)
 
 
+_BP_SIDES = {"og": BPSide.OG, "oo": BPSide.OO, "cg": BPSide.CG, "co": BPSide.CO}
+
+
+def _normalize_bp_side(value) -> BPSide | None:
+    """Tabbycat's API names BP sides "og" / "oo" / "cg" / "co"; positional 0-3 is accepted too."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 3:
+        return list(_BP_SIDES.values())[value]
+    return _BP_SIDES.get(value) if isinstance(value, str) else None
+
+
+# BP debates have two speakers a side (Tabbycat's `substantive_speakers` is 2 for BP).
+BP_SPEAKERS_PER_TEAM = 2
+
+
+def _detect_format(rounds_payload: list[dict], pairings_by_seq: dict[int, list]) -> DebateFormat:
+    """BP when the first round with a draw has a four-team pairing, else two-team. Read from
+    the pairings the import fetches anyway (they're kept for the round loop), so detection
+    costs no extra request and works on tabs whose preferences aren't public."""
+    for round_data in sorted(rounds_payload, key=lambda r: r.get("seq") or 0):
+        pairings = pairings_by_seq.get(round_data.get("seq"))
+        if pairings:
+            return DebateFormat.BP if any(len(p.get("teams") or []) == 4 for p in pairings) else DebateFormat.TWO_TEAM
+    return DebateFormat.TWO_TEAM
+
+
+def _import_bp_ballots(
+    session: Session,
+    client: "_TabbycatClient",
+    round_seq: int,
+    debate_pk: int,
+    bp_debate: BPDebate,
+    *,
+    judge_by_url: dict[str, int],
+    side_by_team_url: dict[str, BPSide],
+    debater_by_url: dict[str, int],
+    speakers_per_team: int,
+    chair_judge_id: int | None,
+    judge_ids_on_panel: set[int],
+    report: ImportReport,
+    label: str,
+    judge_names: dict[int, str],
+) -> None:
+    """The BP counterpart of `_import_ballots`: same scoresheet selection (latest version per
+    judge, a consensus sheet credited to the chair), then a 1-4 ranking from the team points
+    or, on an elimination sheet with no points, who advanced."""
+
+    def judge(judge_id: int) -> str:
+        return judge_names.get(judge_id, f"judge #{judge_id}")
+
+    with _record_context(f"BP ballots for {label}", {"round_seq": round_seq, "debate_pk": debate_pk}):
+        submissions = client.get_list(
+            client.url(
+                f"/api/v1/tournaments/{client.slug}/rounds/{round_seq}/pairings/{debate_pk}/ballots?confirmed=true"
+            )
+        )
+        sheet_by_judge: dict[int, tuple[int, dict, dict]] = {}
+        for submission in submissions:
+            if submission.get("discarded"):
+                continue
+            version = submission.get("version") or 0
+            for sheet in (submission.get("result") or {}).get("sheets", []):
+                adjudicator_url = sheet.get("adjudicator")
+                if adjudicator_url:
+                    judge_id = judge_by_url.get(adjudicator_url)
+                    if judge_id is None:
+                        _skip(
+                            report,
+                            f"{label}: a scoresheet's adjudicator isn't among the imported adjudicators, skipped",
+                            "ballot_judge_unknown",
+                        )
+                        continue
+                else:
+                    judge_id = chair_judge_id
+                    if judge_id is None:
+                        _skip(report, f"{label}: consensus scoresheet but no chair to credit it to, skipped", "ballot_no_chair")
+                        continue
+                if judge_id not in judge_ids_on_panel:
+                    _skip(
+                        report,
+                        f"{label}: scoresheet from {judge(judge_id)}, who isn't on the panel, skipped",
+                        "ballot_judge_unknown",
+                    )
+                    continue
+                existing = sheet_by_judge.get(judge_id)
+                if existing is not None:
+                    _skip(report, f"{label}: two scoresheets from {judge(judge_id)}, kept the latest version", "duplicate_ballot")
+                    if version <= existing[0]:
+                        continue
+                sheet_by_judge[judge_id] = (version, sheet, submission)
+
+        any_ballot = False
+        for judge_id, (_version, sheet, submission) in sheet_by_judge.items():
+            resolved = [
+                (side, team_result)
+                for team_result in sheet.get("teams") or []
+                if (side := side_by_team_url.get(team_result.get("team"))) is not None
+            ]
+            if len({side for side, _ in resolved}) != 4:
+                _skip(
+                    report,
+                    f"{label}: {judge(judge_id)}'s scoresheet covers {len(resolved)} of the 4 teams, skipped",
+                    "bp_ballot_incomplete",
+                )
+                continue
+
+            rank_by_side: dict[BPSide, int] = {}
+            for side, team_result in resolved:
+                if team_result.get("points") is not None:
+                    rank_by_side[side] = 4 - int(team_result["points"])
+                elif team_result.get("rank") is not None:
+                    rank_by_side[side] = int(team_result["rank"])
+            advanced_by_side: dict[BPSide, bool] = {}
+            if sorted(rank_by_side.values()) != [1, 2, 3, 4]:
+                rank_by_side = {}
+                for side, team_result in resolved:
+                    if team_result.get("win") is not None:
+                        advanced_by_side[side] = bool(team_result["win"])
+                if len(advanced_by_side) != 4 or not any(advanced_by_side.values()):
+                    _skip(
+                        report,
+                        f"{label}: {judge(judge_id)}'s scoresheet has neither a full ranking nor who advanced, skipped",
+                        "ballot_no_winner",
+                    )
+                    continue
+
+            ballot = BPBallot(
+                bp_debate_id=bp_debate.id, judge_id=judge_id, forfeit=bool(submission.get("forfeit", False))
+            )
+            session.add(ballot)
+            session.flush()
+            report.ballots += 1
+            any_ballot = True
+            for side, rank in rank_by_side.items():
+                session.add(BPBallotTeam(bp_ballot_id=ballot.id, side=side, rank=rank))
+            for side, advanced in advanced_by_side.items():
+                session.add(BPBallotTeam(bp_ballot_id=ballot.id, side=side, advanced=advanced))
+
+            for side, team_result in resolved:
+                speeches = team_result.get("speeches") or []
+                if len(speeches) > speakers_per_team:
+                    _skip(
+                        report,
+                        f"{label}: {len(speeches)} speeches on one side of {judge(judge_id)}'s scoresheet, "
+                        f"kept the first {speakers_per_team}",
+                        "extra_speeches",
+                    )
+                for index, speech in enumerate(speeches[:speakers_per_team]):
+                    debater_id = debater_by_url.get(speech.get("speaker"))
+                    if debater_id is None:
+                        _skip(
+                            report,
+                            f"{label}: a speech on {judge(judge_id)}'s scoresheet is by an unknown speaker, skipped",
+                            "unknown_speaker",
+                        )
+                        continue
+                    if speech.get("score") is None:
+                        continue  # an elim sheet's speech with no score: nothing to keep
+                    try:
+                        score_in = BPSpeakerScoreCreate(
+                            debater_id=debater_id,
+                            side=side,
+                            position=BPPosition(index + 1),
+                            final_score=speech["score"],
+                        )
+                    except ValidationError as exc:
+                        _skip(
+                            report,
+                            f"{label}: invalid speaker score on {judge(judge_id)}'s scoresheet, skipped ({exc})",
+                            "invalid_score",
+                        )
+                        continue
+                    session.add(BPSpeakerScore.model_validate(score_in, update={"bp_ballot_id": ballot.id}))
+                    report.speaker_scores += 1
+            session.flush()
+
+        if any_ballot:
+            recompute_bp_result(session, bp_debate)
+
+
+def _add_panel(
+    session: Session, adjudicators: dict | None, judge_by_url: dict[str, int], add
+) -> tuple[int | None, set[int]]:
+    """Chair, panellists and trainees, each judge once. `add(judge_id, is_chair, is_trainee)`
+    creates the format's link row. Returns (chair id, judge ids on the panel)."""
+    on_panel: set[int] = set()
+    chair_id: int | None = None
+    if not adjudicators:
+        return None, on_panel
+    entries = [(adjudicators.get("chair"), True, False)]
+    entries += [(url, False, False) for url in adjudicators.get("panellists") or []]
+    entries += [(url, False, True) for url in adjudicators.get("trainees") or []]
+    for url, is_chair, is_trainee in entries:
+        judge_id = judge_by_url.get(url) if url else None
+        if judge_id is None or judge_id in on_panel:
+            continue
+        add(judge_id, is_chair, is_trainee)
+        on_panel.add(judge_id)
+        if is_chair:
+            chair_id = judge_id
+    session.flush()
+    return chair_id, on_panel
+
+
+def _import_bp_pairing(
+    session: Session,
+    client: "_TabbycatClient",
+    seq: int,
+    round_id: int,
+    pairing: dict,
+    *,
+    team_by_url: dict[str, int],
+    team_label_by_id: dict[int, str],
+    judge_by_url: dict[str, int],
+    judge_name_by_id: dict[int, str],
+    debater_by_url: dict[str, int],
+    venue_name_by_url: dict[str, str],
+    speakers_per_team: int,
+    include_ballots: bool,
+    round_label: str,
+    report: ImportReport,
+) -> tuple[BPDebate, bool] | None:
+    """One four-team pairing -> a `BPDebate` with its teams, panel and (optionally) ballots.
+    Returns (debate, has a panel), or None when the pairing was skipped."""
+    sides: dict[BPSide, str] = {}
+    for team_entry in pairing.get("teams") or []:
+        side = _normalize_bp_side(team_entry.get("side"))
+        if side is None or side in sides:
+            sides = {}
+            break
+        sides[side] = team_entry.get("team")
+    if len(sides) != 4:
+        _skip(
+            report,
+            f"Round {seq} pairing {pairing.get('id')}: expected the four BP sides, got "
+            f"{len(pairing.get('teams') or [])} team(s), skipped",
+            "unmappable_sides",
+        )
+        return None
+    team_id_by_side = {side: team_by_url.get(url) for side, url in sides.items()}
+    if any(team_id is None for team_id in team_id_by_side.values()):
+        _skip(report, f"Round {seq} pairing {pairing.get('id')}: team not found in imported set, skipped", "unknown_team")
+        return None
+
+    venue_url = pairing.get("venue")
+    bp_debate = BPDebate(round_id=round_id, room=venue_name_by_url.get(venue_url) if venue_url else None)
+    session.add(bp_debate)
+    session.flush()
+    report.debates += 1
+    for side, team_id in team_id_by_side.items():
+        session.add(BPDebateTeam(bp_debate_id=bp_debate.id, team_id=team_id, side=side))
+
+    def add(judge_id: int, is_chair: bool, is_trainee: bool) -> None:
+        session.add(BPDebateJudge(bp_debate_id=bp_debate.id, judge_id=judge_id, is_chair=is_chair, is_trainee=is_trainee))
+
+    chair_id, on_panel = _add_panel(session, pairing.get("adjudicators"), judge_by_url, add)
+    if include_ballots:
+        teams_label = " / ".join(str(team_label_by_id.get(team_id_by_side[s])) for s in BPSide)
+        _import_bp_ballots(
+            session,
+            client,
+            seq,
+            pairing["id"],
+            bp_debate,
+            judge_by_url=judge_by_url,
+            side_by_team_url={url: side for side, url in sides.items()},
+            debater_by_url=debater_by_url,
+            speakers_per_team=speakers_per_team,
+            chair_judge_id=chair_id,
+            judge_ids_on_panel=on_panel,
+            report=report,
+            label=f"{round_label} {teams_label}",
+            judge_names=judge_name_by_id,
+        )
+    return bp_debate, bool(on_panel)
+
+
+def _bp_debates_without_result(session: Session, debate_ids: list[int]) -> int:
+    if not debate_ids:
+        return 0
+    decided = session.exec(
+        select(BPDebateTeam.bp_debate_id)
+        .where(
+            BPDebateTeam.bp_debate_id.in_(debate_ids),
+            (BPDebateTeam.rank.is_not(None)) | (BPDebateTeam.advanced.is_not(None)),
+        )
+        .distinct()
+    ).all()
+    return len(debate_ids) - len(set(decided))
+
+
 def _join(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
@@ -1030,9 +1358,8 @@ def _run_import(
         include_ballots,
         client._cache_dir or "(disabled)",
     )
-    existing = session.exec(select(Tournament).where(Tournament.slug == slug)).first()
-    if existing is not None:
-        raise TournamentAlreadyExists(slug)
+    if find_imported_tournament(session, base_url, slug) is not None:
+        raise TournamentAlreadyExists(slug, base_url)
 
     overrides = overrides or ImportOverrides()
 
@@ -1047,17 +1374,34 @@ def _run_import(
         for t in session.exec(select(Tournament)).all()
         if jaro_winkler(name_key(t.name), name_key(tourney_data.get("name") or "")) >= TOURNAMENT_SIMILAR_SCORE
     ]
+    # The format decides how debates are stored, and team sizes are judged against it, so it's
+    # settled before anything is created: the rounds list and the first drawn round's pairings
+    # are fetched now and reused below.
+    rounds_payload = client.get_list(client.url(f"/api/v1/tournaments/{slug}/rounds"))
+    pairings_by_seq: dict[int, list] = {}
+    for round_data in sorted(rounds_payload, key=lambda r: r.get("seq") or 0):
+        pairings_by_seq[round_data["seq"]] = client.get_list(
+            client.url(f"/api/v1/tournaments/{slug}/rounds/{round_data['seq']}/pairings")
+        )
+        if pairings_by_seq[round_data["seq"]]:
+            break
+    debate_format = _detect_format(rounds_payload, pairings_by_seq)
+    speakers_per_team = BP_SPEAKERS_PER_TEAM
     with _record_context(f"tournament {slug}", tourney_data):
         tournament = Tournament(
             name=tourney_data["name"],
             abbr=tourney_data.get("short_name") or None,
             base_url=base_url,
             slug=slug,
+            format=debate_format,
         )
         session.add(tournament)
         session.flush()
     report = ImportReport(
-        tournament_id=tournament.id, tournament_name=tournament.name, tournament_abbr=tournament.abbr
+        tournament_id=tournament.id,
+        tournament_name=tournament.name,
+        tournament_abbr=tournament.abbr,
+        format=debate_format,
     )
     if report_sink is not None:
         report_sink.append(report)
@@ -1069,6 +1413,8 @@ def _run_import(
             f"An existing tournament has a very similar name: {other.name!r} (#{other.id}, slug {other.slug!r}). "
             f"Make sure this isn't the same tournament under another slug.",
         )
+    if debate_format == DebateFormat.BP:
+        _issue(report, "info", "bp_format", "British Parliamentary tab: debates are imported as four-team BP debates")
     created_ids: dict[str, set[int]] = {"institution": set(), "debater": set(), "judge": set()}
     claimed: dict[str, dict[int, str | None]] = {"debater": {}, "judge": {}}
     person_index: dict[str, PersonIndex] = {
@@ -1231,8 +1577,8 @@ def _run_import(
 
             seen_debaters: dict[int, str] = {}
             speakers = team_data.get("speakers", [])
-            # Teams often register reserves, so only a team that can't field three is unusual.
-            if len(speakers) < 3:
+            # Teams often register reserves, so only a team that can't field a full side is unusual.
+            if len(speakers) < (2 if tournament.format == DebateFormat.BP else 3):
                 _issue(
                     report,
                     "warning",
@@ -1412,7 +1758,7 @@ def _run_import(
     round_label_by_seq: dict[int, str] = {}
     rounds_fetched = 0
     rounds_no_motion = 0
-    for round_data in client.get_list(client.url(f"/api/v1/tournaments/{slug}/rounds")):
+    for round_data in rounds_payload:
         rounds_fetched += 1
         with _record_context(f"round seq={round_data.get('seq')}", round_data):
             round_ = Round(
@@ -1479,10 +1825,46 @@ def _run_import(
     total_rounds = len(round_ids_by_seq)
     for round_index, (seq, round_id) in enumerate(round_ids_by_seq.items(), start=1):
         step(f"Round {seq}: fetching pairings", round_index - 1, total_rounds)
-        pairings = client.get_list(client.url(f"/api/v1/tournaments/{slug}/rounds/{seq}/pairings"))
+        pairings = pairings_by_seq.pop(seq, None)
+        if pairings is None:
+            pairings = client.get_list(client.url(f"/api/v1/tournaments/{slug}/rounds/{seq}/pairings"))
         pairings_seen += len(pairings)
         round_debates: list[Debate] = []
         logger.info("round %d: %d pairings fetched", seq, len(pairings))
+        if debate_format == DebateFormat.BP:
+            round_label = round_label_by_seq.get(seq, f"Round {seq}")
+            bp_ids: list[int] = []
+            for pairing_index, pairing in enumerate(pairings, start=1):
+                if include_ballots:
+                    step(f"Round {seq}: fetching ballots", pairing_index - 1, len(pairings))
+                with _record_context(f"round {seq} BP pairing {pairing.get('id')}", pairing):
+                    created = _import_bp_pairing(
+                        session,
+                        client,
+                        seq,
+                        round_id,
+                        pairing,
+                        team_by_url=team_by_url,
+                        team_label_by_id=team_label_by_id,
+                        judge_by_url=judge_by_url,
+                        judge_name_by_id=judge_name_by_id,
+                        debater_by_url=debater_by_url,
+                        venue_name_by_url=venue_name_by_url,
+                        speakers_per_team=speakers_per_team,
+                        include_ballots=include_ballots,
+                        round_label=round_label,
+                        report=report,
+                    )
+                if created is not None:
+                    bp_ids.append(created[0].id)
+                    if not created[1]:
+                        debates_without_panel += 1
+            if include_ballots:
+                missing = _bp_debates_without_result(session, bp_ids)
+                if missing:
+                    winnerless_by_round[round_label] = (missing, len(bp_ids))
+            logger.info("round %d (BP): %d debate(s) created", seq, len(bp_ids))
+            continue
         round_debates_created = 0
         round_pairings_skipped = 0
         for pairing_index, pairing in enumerate(pairings, start=1):
@@ -1614,7 +1996,18 @@ def _run_import(
             "no_adjudicator",
             f"{debates_without_panel} debate(s) have no adjudicator on the imported panel",
         )
-    if winnerless_by_round:
+    if winnerless_by_round and debate_format == DebateFormat.BP:
+        missing = sum(m for m, _ in winnerless_by_round.values())
+        _issue(
+            report,
+            "warning",
+            "debates_without_result",
+            f"{missing} of {report.debates} BP debates will be imported without a result ("
+            + ", ".join(f"{r} {m} of {n}" for r, (m, n) in winnerless_by_round.items())
+            + "). Usually their scoresheets in Tabbycat are blank; those debates won't count toward "
+            "team standings or bracket finishes",
+        )
+    elif winnerless_by_round:
         missing = sum(m for m, _ in winnerless_by_round.values())
         _issue(
             report,
@@ -1625,7 +2018,14 @@ def _run_import(
             + "). Usually their judges' scoresheets in Tabbycat are blank or mark no winner (listed under "
             "scoresheets with no winner); those debates won't count toward team standings or bracket finishes",
         )
-    if pairings_seen and report.debates == 0:
+    if pairings_seen and report.debates == 0 and debate_format == DebateFormat.BP:
+        _issue(
+            report,
+            "blocking",
+            "no_bp_debates",
+            f"None of the {pairings_seen} pairings is a four-team BP debate, so nothing would be imported",
+        )
+    elif pairings_seen and report.debates == 0:
         _issue(
             report,
             "blocking",

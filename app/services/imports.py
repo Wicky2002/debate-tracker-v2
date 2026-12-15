@@ -35,7 +35,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, select
 
 from app.core.config import settings
-from app.models import ImportBatch, ImportJob, Institution, Debater, Judge, Tournament, User
+from app.models import ImportBatch, ImportJob, Institution, Debater, Judge, User
 from app.services.public_site import cache as public_cache
 from app.services.stats.profiles import refresh_profiles
 from app.services.tabbycat import (
@@ -46,6 +46,7 @@ from app.services.tabbycat import (
     TabbycatImportError,
     TournamentAlreadyExists,
     describe_integrity_error,
+    find_imported_tournament,
     import_tournament,
 )
 
@@ -356,8 +357,8 @@ def _describe_failure(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _already_imported_report(session: Session, slug: str) -> ImportReport:
-    existing = session.exec(select(Tournament).where(Tournament.slug == slug)).first()
+def _already_imported_report(session: Session, base_url: str, slug: str) -> ImportReport:
+    existing = find_imported_tournament(session, base_url, slug)
     report = ImportReport(tournament_id=existing.id if existing else None)
     label = f"{existing.name} (#{existing.id})" if existing else slug
     report.issues.append(
@@ -393,7 +394,7 @@ def _check_jobs(bind: Engine, jobs: list[tuple[int, str | None]], include_ballot
                             cache_dir=str(_staging(job_id)),
                         )
                     except TournamentAlreadyExists:
-                        report = _already_imported_report(session, job.slug)
+                        report = _already_imported_report(session, job.base_url, job.slug)
             except Exception as exc:
                 logger.warning("import check of %s@%s failed: %s", job.slug, job.base_url, exc)
                 _clear_staging(job_id)

@@ -1,8 +1,11 @@
 # Debate Tracker v2
 
-FastAPI + SQLModel backend for tracking debate tournaments (Asian/Australs/WSDC two-team
-format). Backed by Postgres (`DATABASE_URL` in `.env`); falls back to in-memory SQLite
-if unset.
+FastAPI + SQLModel backend for tracking debate tournaments in two formats: Asian /
+Australs / WSDC (two teams) and British Parliamentary (four teams). Backed by Postgres
+(`DATABASE_URL` in `.env`); falls back to in-memory SQLite if unset.
+
+Upgrading an existing database to the BP release? Run `make db-bp-format` before deploying
+(see [operations](docs/operations.md#upgrading-an-existing-database-for-bp)).
 
 ## Quick start
 

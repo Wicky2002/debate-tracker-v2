@@ -497,14 +497,34 @@ def test_import_with_api_key_sends_token_header() -> None:
 
 
 def test_duplicate_slug_is_409(client: TestClient, session: Session) -> None:
-    created = client.post("/api/v1/tournaments", json={"name": "Existing", "slug": SLUG})
+    created = client.post("/api/v1/tournaments", json={"name": "Existing", "slug": SLUG, "base_url": BASE_URL})
     assert created.status_code == 201
 
     with respx.mock:
         # No routes registered: the pre-flight check must fail before any HTTP call.
         resp = client.post(IMPORT_URL, json=_import_payload())
+        # The same tab with a trailing slash / other casing is still the same site.
+        again = client.post(IMPORT_URL, json=_import_payload(base_url=BASE_URL.upper() + "/"))
 
     assert resp.status_code == 409
+    assert again.status_code == 409
+
+
+def test_same_slug_on_another_tab_site_is_a_different_tournament(client: TestClient, session: Session) -> None:
+    """A slug is unique per Tabbycat site only: `apiitisdc2026` is the schools ISDC on one
+    site and the university IUDC on another."""
+    created = client.post(
+        "/api/v1/tournaments", json={"name": "Other", "slug": SLUG, "base_url": "https://other.example.com"}
+    )
+    assert created.status_code == 201
+
+    with respx.mock:
+        register_routes()
+        resp = client.post(IMPORT_URL, json=_import_payload())
+
+    assert resp.status_code == 201, resp.text
+    slugs = session.exec(select(Tournament.base_url).where(Tournament.slug == SLUG)).all()
+    assert sorted(slugs) == ["https://other.example.com", BASE_URL]
 
 
 def test_include_ballots_false_skips_ballot_requests(client: TestClient, session: Session) -> None:
