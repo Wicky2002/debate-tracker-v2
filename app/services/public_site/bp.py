@@ -38,6 +38,7 @@ from app.models import (
     TeamMember,
     Tournament,
 )
+from app.services.league import DebaterLeagueEntry, DebaterLeagueSeason, debater_league
 from app.services.public_site import cache
 from app.services.public_site.brackets import _finish
 from app.services.public_site.loaders import (
@@ -494,38 +495,100 @@ def _team_results(rows: list[BPDebateTeam], team_refs: dict[int, TeamRef]) -> li
     ]
 
 
-def _finishes(
+@dataclass
+class BPBracket:
+    """How far each team went in a BP tournament's elims, as rounds from the final (0: the
+    final, 1: semis, ...; `depths` past octos keep counting, unlike the finish labels)."""
+
+    depths: dict[int, int] = field(default_factory=dict)
+    champion: int | None = None
+    finalists: list[int] = field(default_factory=list)  # the final's other teams
+    has_elims: bool = False
+
+
+def bp_bracket(elim_rounds: list[list[list[tuple[int, bool | None]]]]) -> BPBracket:
+    """Pure: `elim_rounds` in order, each a list of debates, each a list of (team_id, advanced).
+
+    A round's depth is set by its debate count (1 is the final, 2 semis, 3-4 quarters...), and a
+    team went out at the last round it appears in. With no final decided yet, the last round's
+    advancing teams went one stage further."""
+    rounds = [r for r in elim_rounds if r]
+    bracket = BPBracket(has_elims=bool(rounds))
+    if not rounds:
+        return bracket
+    last_index = len(rounds) - 1
+    last_depth = _depth(len(rounds[-1]))
+    for index, round_ in enumerate(rounds):
+        for debate in round_:
+            for team_id, _advanced in debate:
+                bracket.depths[team_id] = last_depth + (last_index - index)
+    last_rows = [row for debate in rounds[-1] for row in debate]
+    if last_depth == 0:
+        winners = [team_id for team_id, advanced in last_rows if advanced]
+        if len(winners) == 1:
+            bracket.champion = winners[0]
+        bracket.finalists = [team_id for team_id, _ in last_rows if team_id != bracket.champion]
+        return bracket
+    for team_id, advanced in last_rows:
+        if advanced:
+            bracket.depths[team_id] = last_depth - 1
+    return bracket
+
+
+def _elim_rounds(
     rounds: list[Round], debates: list[BPDebate], results: list[BPDebateTeam]
-) -> tuple[dict[int, str], int | None, list[int]]:
-    """How far each team went, the champion and the other finalists (see the module doc)."""
+) -> list[list[list[tuple[int, bool | None]]]]:
     debates_by_round: dict[int, list[int]] = defaultdict(list)
     for d in debates:
         debates_by_round[d.round_id].append(d.id)
-    teams_by_debate: dict[int, list[BPDebateTeam]] = defaultdict(list)
+    teams_by_debate: dict[int, list[tuple[int, bool | None]]] = defaultdict(list)
     for r in results:
-        teams_by_debate[r.bp_debate_id].append(r)
-    elims = [r for r in rounds if r.isElimination and debates_by_round.get(r.id)]
-    if not elims:
-        return {}, None, []
-    last, last_index = elims[-1], len(elims) - 1
-    last_depth = _depth(len(debates_by_round[last.id]))
-    last_round_of: dict[int, int] = {}
-    for index, round_ in enumerate(elims):
-        for debate_id in debates_by_round[round_.id]:
-            for r in teams_by_debate[debate_id]:
-                last_round_of[r.team_id] = index
-    finishes = {team_id: _finish(last_depth + (last_index - index)) for team_id, index in last_round_of.items()}
-    last_rows = [r for debate_id in debates_by_round[last.id] for r in teams_by_debate[debate_id]]
-    if last_depth == 0:
-        winners = [r.team_id for r in last_rows if r.advanced]
-        if len(winners) == 1:
-            finishes[winners[0]] = "champion"
-            return finishes, winners[0], [r.team_id for r in last_rows if r.team_id != winners[0]]
-        return finishes, None, [r.team_id for r in last_rows]
-    for r in last_rows:  # no final yet: the last round's advancing teams went one stage further
-        if r.advanced:
-            finishes[r.team_id] = _finish(last_depth - 1)
-    return finishes, None, []
+        teams_by_debate[r.bp_debate_id].append((r.team_id, r.advanced))
+    return [
+        [teams_by_debate[debate_id] for debate_id in debates_by_round[r.id]]
+        for r in sorted(rounds, key=lambda r: r.seq)
+        if r.isElimination
+    ]
+
+
+def _finishes(
+    rounds: list[Round], debates: list[BPDebate], results: list[BPDebateTeam]
+) -> tuple[dict[int, str], int | None, list[int]]:
+    """How far each team went (as the public finish label), the champion and the finalists."""
+    bracket = bp_bracket(_elim_rounds(rounds, debates, results))
+    finishes = {team_id: _finish(depth) for team_id, depth in bracket.depths.items()}
+    if bracket.champion is not None:
+        finishes[bracket.champion] = "champion"
+    return finishes, bracket.champion, bracket.finalists
+
+
+def bp_brackets(session: Session, tournament_ids: list[int]) -> dict[int, BPBracket]:
+    """`bp_bracket` for several tournaments in two queries (the league's computed results)."""
+    if not tournament_ids:
+        return {}
+    rows = session.exec(
+        select(Round, BPDebate)
+        .join(BPDebate, col(BPDebate.round_id) == col(Round.id))
+        .where(col(Round.tournament_id).in_(tournament_ids), Round.isElimination == True)  # noqa: E712
+        .order_by(Round.seq, BPDebate.id)
+    ).all()
+    results = session.exec(
+        select(BPDebateTeam).where(col(BPDebateTeam.bp_debate_id).in_([d.id for _, d in rows] or [-1]))
+    ).all()
+    rounds_by_t: dict[int, dict[int, Round]] = defaultdict(dict)
+    debates_by_t: dict[int, list[BPDebate]] = defaultdict(list)
+    tournament_of_debate = {}
+    for round_, debate in rows:
+        rounds_by_t[round_.tournament_id][round_.id] = round_
+        debates_by_t[round_.tournament_id].append(debate)
+        tournament_of_debate[debate.id] = round_.tournament_id
+    results_by_t: dict[int, list[BPDebateTeam]] = defaultdict(list)
+    for r in results:
+        results_by_t[tournament_of_debate[r.bp_debate_id]].append(r)
+    return {
+        tid: bp_bracket(_elim_rounds(list(rounds_by_t[tid].values()), debates_by_t[tid], results_by_t[tid]))
+        for tid in tournament_ids
+    }
 
 
 # --- Tournament list --------------------------------------------------------------------------
@@ -758,6 +821,8 @@ class PublicBPDebater(SQLModel):
     positions: list[BPPositionCell]
     speeches: list[BPSpeechRow]  # newest first
     partners: list[BPPartnerRow]
+    league: list[DebaterLeagueEntry] = []  # BP league points their teams won, newest season first
+    league_seasons: list[DebaterLeagueSeason] = []  # their share of each school's season total
 
 
 def bp_team_ids_of_debater(session: Session, debater_id: int) -> list[int]:
@@ -878,6 +943,7 @@ def build_bp_debater(session: Session, debater_id: int, team_ids: list[int]) -> 
             )
         )
 
+    league_share = debater_league(session, set(team_ids), DebateFormat.BP)
     people = debater_refs(session, [debater_id])
     latest = rows[0].team if rows else None
     return PublicBPDebater(
@@ -911,6 +977,8 @@ def build_bp_debater(session: Session, debater_id: int, team_ids: list[int]) -> 
             (BPPartnerRow(debater=partner_ref[pid], tournaments=n) for pid, n in partner_count.items()),
             key=lambda p: (-p.tournaments, p.debater.name),
         ),
+        league=league_share.entries,
+        league_seasons=league_share.seasons,
     )
 
 

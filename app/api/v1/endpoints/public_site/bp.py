@@ -1,7 +1,9 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 
 from app.api.deps import SessionDep, get_or_404
-from app.models import BPDebate, Debater, Institution, Judge
+from app.models import BPDebate, DebateFormat, Debater, Institution, Judge
+from app.models.membership import YEAR_MAX, YEAR_MIN
+from app.services import league as league_service
 from app.services.public_site import bp
 
 # British Parliamentary pages. A debater, judge or school with no BP history 404s here, as
@@ -11,6 +13,16 @@ router = APIRouter(prefix="/bp", tags=["public"])
 
 def _not_found(kind: str, id_: int) -> HTTPException:
     return HTTPException(status.HTTP_404_NOT_FOUND, detail=f"No British Parliamentary record for {kind} {id_}")
+
+
+@router.get("/league", response_model=league_service.League)
+def get_bp_league(
+    session: SessionDep,
+    season: int | None = Query(default=None, ge=YEAR_MIN, le=YEAR_MAX),
+) -> league_service.League:
+    """The BP league table for a season (defaults to the latest), on the Schools League's rules:
+    each school's best knockout finish per league tournament, hosting points and adjustments."""
+    return league_service.league(session, season, DebateFormat.BP)
 
 
 @router.get("/tournaments", response_model=bp.BPTournamentList)

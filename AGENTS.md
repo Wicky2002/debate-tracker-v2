@@ -202,6 +202,14 @@ is covered automatically, and a new public write must be added there deliberatel
 - **Schools League** (`app/services/league.py`, models in `app/models/league.py`, public
   `GET /public/league?season=`, console `admin/league.py` at `/admin/league` + CRUD
   `/admin/league-adjustments`).
+  - **Two leagues, one engine.** `LeagueTournament.format` and `LeagueAdjustment.format` (two-team
+    by default) say which league a row belongs to: the Schools League or the **BP league**
+    (`GET /public/bp/league?season=`). Every service function takes `fmt`, and the admin views take
+    `?format=bp` (default `two_team`). A linked tab must be of the league's format (422 otherwise);
+    a league tournament's format is set when it is added (from the linked tab) and never changes.
+    The rules are identical; a BP finish comes from `bp_brackets` (depth by debates per round, the
+    final's three other teams each runner-up). The BP debater page carries `league` /
+    `league_seasons` like the two-team one. `make db-bp-format` adds both columns.
   - **Tables.** A `LeagueTournament` is one column of a season's table and need not be imported:
     `tournament_id` is optional (`SET NULL`, so deleting the tab leaves a manual entry).
     `LeagueHost` rows are the hosting schools; no hosts means an external organizer.
